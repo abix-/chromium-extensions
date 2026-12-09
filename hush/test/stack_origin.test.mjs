@@ -106,14 +106,28 @@ test("mainworld stackOriginHost matches every fixture case", () => {
 });
 
 test("V8 stack-format self-test stays silent when the parser is healthy", () => {
-  // The self-test runs on mainworld init and only sets
-  // window.__hush_stack_selftest_failed__ on parse-mismatch. The
-  // vm context above has a healthy URL parser, so the self-test
-  // should be silent (flag undefined).
+  // The self-test runs on mainworld init against a real
+  // `new Error().stack` and only sets
+  // window.__hush_stack_selftest_failed__ on format/parse failure.
   const { ctx } = loadMainworld();
   assert.strictEqual(
     ctx.window.__hush_stack_selftest_failed__,
     undefined,
-    "self-test sets the flag only on parser regression"
+    "self-test sets the flag only on parser/format regression"
   );
+});
+
+test("V8 stack-format self-test detects non-V8 stack format", () => {
+  const { ctx } = loadMainworld();
+  const runStackSelfTest = ctx.window.__hush_mainworld__.runStackSelfTest;
+  assert.strictEqual(typeof runStackSelfTest, "function");
+
+  const spidermonkeyStack = "__hushStackProbe@https://example.com/a.js:1:1\n";
+  const failure = runStackSelfTest(spidermonkeyStack);
+  assert.ok(failure, "non-V8 stack format must trigger self-test failure");
+  assert.match(failure.reason, /unexpected V8 stack-frame format/i);
+
+  const missingProbe = "Error\n    at otherFn (https://example.com/a.js:1:1)\n";
+  const failure2 = runStackSelfTest(missingProbe);
+  assert.ok(failure2, "missing probe frame must trigger self-test failure");
 });

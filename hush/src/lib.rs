@@ -17,7 +17,6 @@ mod compute;
 mod detectors;
 mod learn;
 mod lint;
-mod main_world;
 mod simulate;
 mod stack;
 mod suggestion;

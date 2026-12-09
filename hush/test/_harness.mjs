@@ -6,9 +6,9 @@
 // tests to reach into.
 //
 // Consumers:
-//   - emit_contract.test.mjs  -- asserts the shape of what each
+//   - emit_contract.test.mjs . Asserts the shape of what each
 //     hook emits into window.__hush_stub_q__.
-//   - kill_switch.test.mjs    -- asserts the always-on spoof
+//   - kill_switch.test.mjs   . Asserts the always-on spoof
 //     branches (sendbeacon, clipboard-read, bluetooth, usb, hid,
 //     serial) return spec-compliant denial values when their kind
 //     tag is present in `document.documentElement.dataset.hushSpoof`.
@@ -264,6 +264,7 @@ export function makeContext() {
     HID,
     Serial,
     DOMException,
+    URL,
     document,
     navigator,
     getComputedStyle(el) {
@@ -297,6 +298,7 @@ export function makeContext() {
     HID,
     Serial,
     DOMException,
+    URL,
     Uint8ClampedArray,
     Uint8Array,
     fetch: fetchStub,

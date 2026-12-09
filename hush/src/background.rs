@@ -18,7 +18,7 @@ use crate::canon::pattern_keyword;
 use crate::compute::compute_suggestions as rust_compute_suggestions;
 use crate::types::{
     Allowlist, BehaviorState, BlockedUrl, Config, FirewallEvent, FirewallEvidence,
-    GLOBAL_SCOPE_KEY, IframeHit, JsCall, RemovedElement, Resource, StickyHit, Suggestion,
+    GLOBAL_SCOPE_KEY, IframeHit, RemovedElement, Resource, StickyHit, Suggestion,
 };
 use indexmap::IndexMap;
 use js_sys::{Array, Function, Object, Promise, Reflect};
@@ -574,6 +574,19 @@ async fn do_sync_dynamic_rules() -> Result<(), JsValue> {
                     &JsValue::from_str("urlFilter"),
                     &JsValue::from_str(pattern),
                 )?;
+                // Block rules omit initiatorDomains intentionally (cross-origin
+                // iframes). Site-scoped Allow rules MUST set initiatorDomains
+                // so a per-site exception stays scoped to that site + subdomains
+                // rather than punching a global hole across every tab.
+                if action_kind == "allow" && domain != GLOBAL_SCOPE_KEY {
+                    let initiators = Array::new();
+                    initiators.push(&JsValue::from_str(domain));
+                    Reflect::set(
+                        &condition,
+                        &JsValue::from_str("initiatorDomains"),
+                        &initiators,
+                    )?;
+                }
                 Reflect::set(&rule, &JsValue::from_str("condition"), &condition)?;
                 add_rules.push(&rule);
             }
@@ -628,22 +641,7 @@ async fn rehydrate_rule_patterns() {
     };
 
     let config = load_config().await.unwrap_or_default();
-    // Build pattern -> source_domain reverse map, tolerating a trailing `^`.
-    // Reverse-lookup map: (action, normalized_pattern) -> source domain.
-    // Allow and Block rules can share a urlFilter (that's the whole
-    // point of Allow) so the key includes the action.
-    let mut pattern_to_source: HashMap<(String, String), String> = HashMap::new();
-    for (domain, cfg) in config.iter() {
-        for (action_kind, entries) in [("block", &cfg.block), ("allow", &cfg.allow)] {
-            for entry in entries {
-                let raw = entry.value.as_str();
-                let normalized = raw.strip_suffix('^').unwrap_or(raw).to_string();
-                pattern_to_source
-                    .entry((action_kind.to_string(), normalized))
-                    .or_insert_with(|| domain.clone());
-            }
-        }
-    }
+    let pattern_to_source = crate::bg_logic::build_dnr_pattern_source_map(&config);
     let mut patterns: HashMap<i32, RuleMeta> = HashMap::new();
     for i in 0..existing.length() {
         let rule = existing.get(i);
@@ -664,10 +662,8 @@ async fn rehydrate_rule_patterns() {
             .and_then(|a| Reflect::get(&a, &JsValue::from_str("type")).ok())
             .and_then(|v| v.as_string())
             .unwrap_or_else(|| "block".to_string());
-        let domain = pattern_to_source
-            .get(&(action_kind.clone(), pattern.clone()))
-            .cloned()
-            .unwrap_or_default();
+        let domain =
+            crate::bg_logic::lookup_dnr_source_domain(&pattern_to_source, &action_kind, &pattern);
         patterns.insert(
             id,
             RuleMeta {
@@ -1433,6 +1429,14 @@ fn handle_message(msg: JsValue, sender: JsValue, send_response: JsValue) -> JsVa
             handle_main_world_hit(&msg, &sender, "silence");
             JsValue::UNDEFINED
         }
+        "hush:selftest-failed" => {
+            let err_msg = Reflect::get(&msg, &JsValue::from_str("msg"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_else(|| "mainworld stack self-test failed".to_string());
+            record_bootstrap_error("mainworld.stack_selftest", err_msg);
+            JsValue::UNDEFINED
+        }
         "hush:log" => {
             handle_log(&msg, &sender);
             JsValue::UNDEFINED
@@ -1648,13 +1652,12 @@ fn handle_spoof_hit(msg: &JsValue, sender: &JsValue) {
         .and_then(|v| v.as_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(iso_now);
-    // Spoof rules live under `spoof` in the merged site config. Find
-    // which scope authored this kind so the log attributes the hit
-    // correctly. If the kind is in neither the site's nor the
-    // global's spoof list (shouldn't happen. We only got here
-    // because mainworld read the dataset), fall back to the matched
-    // site's scope then global.
-    let scope = spoof_scope_for_tab(tab_id, &kind);
+    let explicit_scope = Reflect::get(msg, &JsValue::from_str("scope"))
+        .ok()
+        .and_then(|v| v.as_string());
+    let matched = tab_matched_domain(tab_id);
+    let scope =
+        crate::bg_logic::resolve_event_scope(explicit_scope.as_deref(), matched.as_deref());
     push_firewall_event(
         tab_id,
         FirewallEvent {
@@ -1671,10 +1674,9 @@ fn handle_spoof_hit(msg: &JsValue, sender: &JsValue) {
 }
 
 /// Shared handler for main-world enforced actions (`neuter`,
-/// `silence`). Both have the same wire shape. Origin that matched,
-/// rule value that matched. And both attribute to whichever scope
-/// authored the rule. We resolve scope through the same
-/// matched-domain heuristic `handle_spoof_hit` uses.
+/// `silence`). Both have the same wire shape: origin that matched,
+/// rule value that matched, and the authoring scope stamped by
+/// `content.js` (with matched-domain fallback for legacy senders).
 fn handle_main_world_hit(msg: &JsValue, sender: &JsValue, action: &'static str) {
     let Some(tab_id) = sender_tab_id(sender) else {
         return;
@@ -1695,7 +1697,12 @@ fn handle_main_world_hit(msg: &JsValue, sender: &JsValue, action: &'static str) 
         .and_then(|v| v.as_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(iso_now);
-    let scope = spoof_scope_for_tab(tab_id, &match_value);
+    let explicit_scope = Reflect::get(msg, &JsValue::from_str("scope"))
+        .ok()
+        .and_then(|v| v.as_string());
+    let matched = tab_matched_domain(tab_id);
+    let scope =
+        crate::bg_logic::resolve_event_scope(explicit_scope.as_deref(), matched.as_deref());
     push_firewall_event(
         tab_id,
         FirewallEvent {
@@ -1718,26 +1725,13 @@ fn handle_main_world_hit(msg: &JsValue, sender: &JsValue, action: &'static str) 
     schedule_persist_stats();
 }
 
-/// Resolve which scope authored a given spoof `kind` for a tab. Used
-/// so the firewall log row matches the rule-enumeration row instead
-/// of splitting into an orphan "events from nowhere" entry. Uses the
-/// tab's matched domain when known, otherwise the global scope.
-/// Reading full config from storage would require an async hop that
-/// the sync message handler can't take; the matched-domain heuristic
-/// is correct in the overwhelming majority of cases (spoof kinds are
-/// typically authored site-scoped or global, and the site scope of
-/// the current tab is always one of those).
-fn spoof_scope_for_tab(tab_id: i32, _kind: &str) -> String {
-    let matched = STATE.with(|s| {
+fn tab_matched_domain(tab_id: i32) -> Option<String> {
+    STATE.with(|s| {
         s.borrow()
             .tab_stats
             .get(&tab_id)
             .and_then(|st| st.matched_domain.clone())
-    });
-    match matched {
-        Some(m) if !m.is_empty() => m,
-        _ => GLOBAL_SCOPE_KEY.to_string(),
-    }
+    })
 }
 
 fn handle_log(msg: &JsValue, sender: &JsValue) {
@@ -1781,13 +1775,25 @@ fn handle_js_calls(msg: &JsValue, sender: &JsValue) {
     get_behavior_mut(tab_id, |state| {
         for i in 0..calls.length() {
             let c = calls.get(i);
-            let Ok(mut call) = serde_wasm_bindgen::from_value::<JsCall>(c) else {
-                continue;
-            };
-            if call.reporter_frame.is_none() {
-                call.reporter_frame = frame.clone();
+            let t = Reflect::get(&c, &JsValue::from_str("t"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(iso_now);
+            let explicit_frame = Reflect::get(&c, &JsValue::from_str("reporterFrame"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .filter(|s| !s.is_empty());
+            match serde_wasm_bindgen::from_value::<crate::types::SignalPayload>(c) {
+                Ok(payload) => {
+                    state
+                        .js_calls
+                        .push(payload.into_js_call(t, explicit_frame.or_else(|| frame.clone())));
+                }
+                Err(e) => {
+                    log_error(&format!("invalid SignalPayload dropped: {e}"));
+                }
             }
-            state.js_calls.push(call);
         }
         if state.js_calls.len() > MAX_JS_CALLS {
             let drop = state.js_calls.len() - MAX_JS_CALLS;

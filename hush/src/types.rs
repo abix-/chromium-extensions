@@ -772,6 +772,173 @@ pub enum SignalPayload {
         canvas_sel: String,
         stack: Vec<String>,
     },
+    #[serde(rename = "nav-fp")]
+    NavFp { param: String, stack: Vec<String> },
+    #[serde(rename = "clipboard-fp")]
+    ClipboardFp { method: String, stack: Vec<String> },
+    #[serde(rename = "new-api-probe")]
+    NewApiProbe { method: String, stack: Vec<String> },
+}
+
+impl SignalPayload {
+    /// Convert a validated `SignalPayload` into the flat `JsCall`
+    /// consumed by the detector pipeline.
+    pub fn into_js_call(self, t: String, reporter_frame: Option<String>) -> JsCall {
+        match self {
+            SignalPayload::Fetch {
+                url,
+                method,
+                body_preview,
+                stack,
+            } => JsCall {
+                kind: "fetch".into(),
+                t,
+                stack,
+                url: Some(url),
+                method: Some(method),
+                body_preview,
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::Xhr {
+                url,
+                method,
+                body_preview,
+                stack,
+            } => JsCall {
+                kind: "xhr".into(),
+                t,
+                stack,
+                url: Some(url),
+                method: Some(method),
+                body_preview,
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::Beacon {
+                url,
+                method,
+                body_preview,
+                stack,
+            } => JsCall {
+                kind: "beacon".into(),
+                t,
+                stack,
+                url: Some(url),
+                method: Some(method),
+                body_preview,
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::WsSend {
+                url,
+                method,
+                body_preview,
+                stack,
+            } => JsCall {
+                kind: "ws-send".into(),
+                t,
+                stack,
+                url: Some(url),
+                method: Some(method),
+                body_preview,
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::CanvasFp { method, stack } => JsCall {
+                kind: "canvas-fp".into(),
+                t,
+                stack,
+                method: Some(method),
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::FontFp { font, text, stack } => JsCall {
+                kind: "font-fp".into(),
+                t,
+                stack,
+                font: Some(font),
+                text: Some(text),
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::WebglFp {
+                param,
+                hot_param,
+                stack,
+            } => JsCall {
+                kind: "webgl-fp".into(),
+                t,
+                stack,
+                param: Some(param),
+                hot_param,
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::AudioFp { method, stack } => JsCall {
+                kind: "audio-fp".into(),
+                t,
+                stack,
+                method: Some(method),
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::ListenerAdded { event_type, stack } => JsCall {
+                kind: "listener-added".into(),
+                t,
+                stack,
+                event_type: Some(event_type),
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::ReplayGlobal { vendors } => JsCall {
+                kind: "replay-global".into(),
+                t,
+                vendors,
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::CanvasDraw {
+                op,
+                visible,
+                canvas_sel,
+                stack,
+            } => JsCall {
+                kind: "canvas-draw".into(),
+                t,
+                stack,
+                op: Some(op),
+                visible: Some(visible),
+                canvas_sel: Some(canvas_sel),
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::NavFp { param, stack } => JsCall {
+                kind: "nav-fp".into(),
+                t,
+                stack,
+                param: Some(param),
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::ClipboardFp { method, stack } => JsCall {
+                kind: "clipboard-fp".into(),
+                t,
+                stack,
+                method: Some(method),
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::NewApiProbe { method, stack } => JsCall {
+                kind: "new-api-probe".into(),
+                t,
+                stack,
+                method: Some(method),
+                reporter_frame,
+                ..Default::default()
+            },
+        }
+    }
 }
 
 fn default_beacon_method() -> String {
@@ -891,6 +1058,27 @@ mod signal_payload_tests {
             serde_json::from_str::<SignalPayload>(missing).is_err(),
             "visible is required; omission must fail (0.5.0 bug class)"
         );
+    }
+
+    #[test]
+    fn nav_fp_clipboard_and_device_probe_variants() {
+        let nav = r#"{"kind":"nav-fp","param":"Navigator.userAgent","stack":[]}"#;
+        assert!(matches!(roundtrip(nav), SignalPayload::NavFp { .. }));
+        assert!(serde_json::from_str::<SignalPayload>(r#"{"kind":"nav-fp","stack":[]}"#).is_err());
+
+        let clip = r#"{"kind":"clipboard-fp","method":"readText","stack":[]}"#;
+        assert!(matches!(roundtrip(clip), SignalPayload::ClipboardFp { .. }));
+        assert!(
+            serde_json::from_str::<SignalPayload>(r#"{"kind":"clipboard-fp","stack":[]}"#).is_err()
+        );
+
+        let dev = r#"{"kind":"new-api-probe","method":"Bluetooth.requestDevice","stack":[]}"#;
+        let parsed = roundtrip(dev);
+        assert!(matches!(parsed, SignalPayload::NewApiProbe { .. }));
+        let call = parsed.into_js_call("2026-04-19T12:00:00Z".into(), Some("site.test".into()));
+        assert_eq!(call.kind, "new-api-probe");
+        assert_eq!(call.method.as_deref(), Some("Bluetooth.requestDevice"));
+        assert_eq!(call.reporter_frame.as_deref(), Some("site.test"));
     }
 
     #[test]

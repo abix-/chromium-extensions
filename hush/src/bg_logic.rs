@@ -21,8 +21,8 @@
 
 #![forbid(unsafe_code)]
 
-use crate::types::{Allowlist, BehaviorState, BrokenSelectors};
-use std::collections::VecDeque;
+use crate::types::{Allowlist, BehaviorState, BrokenSelectors, Config, GLOBAL_SCOPE_KEY};
+use std::collections::{HashMap, VecDeque};
 
 /// Push `item` onto `deque`, then evict from the front until the
 /// length is at most `max`. Returns the number of evictions.
@@ -132,6 +132,68 @@ where
         }
     }
     out
+}
+
+/// Resolve the authoring scope for a main-world / content-script hit
+/// event. Prefers the explicit scope sent by `content.js` (which knows
+/// whether the rule was authored under `__global__` or the site key),
+/// falling back to the tab's matched domain only for legacy senders,
+/// then `__global__`.
+pub fn resolve_event_scope(explicit_scope: Option<&str>, matched_domain: Option<&str>) -> String {
+    if let Some(s) = explicit_scope.map(str::trim).filter(|s| !s.is_empty()) {
+        return s.to_string();
+    }
+    if let Some(m) = matched_domain.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_string();
+    }
+    GLOBAL_SCOPE_KEY.to_string()
+}
+
+/// Normalize a DNR URL filter for reverse-lookup matching: trim
+/// surrounding whitespace and strip a single trailing `^` boundary
+/// marker so `||host^` and `||host` match identically on both insert
+/// and lookup.
+pub fn normalize_dnr_pattern(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_suffix('^').unwrap_or(trimmed)
+}
+
+/// Build the `(action, normalized_pattern) -> source_domain` reverse
+/// map used when rehydrating Chrome DNR rules after a service-worker
+/// cold wake. Skips disabled and empty rules to match
+/// `do_sync_dynamic_rules`.
+pub fn build_dnr_pattern_source_map(config: &Config) -> HashMap<(String, String), String> {
+    let mut map = HashMap::new();
+    for (domain, cfg) in config.iter() {
+        for (action_kind, entries) in [("block", &cfg.block), ("allow", &cfg.allow)] {
+            for entry in entries {
+                if entry.disabled {
+                    continue;
+                }
+                let normalized = normalize_dnr_pattern(&entry.value);
+                if normalized.is_empty() {
+                    continue;
+                }
+                map.entry((action_kind.to_string(), normalized.to_string()))
+                    .or_insert_with(|| domain.clone());
+            }
+        }
+    }
+    map
+}
+
+/// Look up the authoring domain for a rehydrated Chrome DNR rule,
+/// applying the same normalization (`trim` + trailing `^` strip) used
+/// when building the reverse map.
+pub fn lookup_dnr_source_domain(
+    map: &HashMap<(String, String), String>,
+    action_kind: &str,
+    raw_pattern: &str,
+) -> String {
+    let normalized = normalize_dnr_pattern(raw_pattern);
+    map.get(&(action_kind.to_string(), normalized.to_string()))
+        .cloned()
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -366,6 +428,89 @@ mod tests {
         assert_eq!(
             out.remove,
             vec!["z".to_string(), "a".to_string(), "m".to_string()]
+        );
+    }
+
+    // ---- resolve_event_scope ------------------------------------
+
+    #[test]
+    fn resolve_event_scope_prefers_explicit_global_on_configured_site() {
+        // Global kill-switch or neuter rule firing on reddit.com must
+        // attribute to __global__, not reddit.com.
+        assert_eq!(
+            resolve_event_scope(Some(GLOBAL_SCOPE_KEY), Some("reddit.com")),
+            GLOBAL_SCOPE_KEY
+        );
+    }
+
+    #[test]
+    fn resolve_event_scope_falls_back_to_matched_domain_then_global() {
+        assert_eq!(
+            resolve_event_scope(None, Some("reddit.com")),
+            "reddit.com".to_string()
+        );
+        assert_eq!(
+            resolve_event_scope(Some(""), Some("reddit.com")),
+            "reddit.com".to_string()
+        );
+        assert_eq!(resolve_event_scope(None, None), GLOBAL_SCOPE_KEY);
+    }
+
+    // ---- DNR pattern rehydration --------------------------------
+
+    #[test]
+    fn rehydrate_lookup_normalizes_trailing_caret_on_both_sides() {
+        use crate::types::{RuleEntry, SiteConfig};
+        let mut cfg = Config::new();
+        cfg.insert(
+            "site.test".into(),
+            SiteConfig {
+                block: vec![RuleEntry::new("||poll.tracker.test^")],
+                allow: vec![RuleEntry::new("||poll.tracker.test/ok")],
+                ..Default::default()
+            },
+        );
+        let map = build_dnr_pattern_source_map(&cfg);
+        assert_eq!(
+            lookup_dnr_source_domain(&map, "block", "||poll.tracker.test^"),
+            "site.test"
+        );
+        assert_eq!(
+            lookup_dnr_source_domain(&map, "block", "||poll.tracker.test"),
+            "site.test"
+        );
+        assert_eq!(
+            lookup_dnr_source_domain(&map, "allow", "||poll.tracker.test/ok^"),
+            "site.test"
+        );
+    }
+
+    #[test]
+    fn rehydrate_skips_disabled_rules() {
+        use crate::types::{RuleEntry, SiteConfig};
+        let mut cfg = Config::new();
+        cfg.insert(
+            "disabled-owner.test".into(),
+            SiteConfig {
+                block: vec![RuleEntry {
+                    value: "||tracker.test".into(),
+                    disabled: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        cfg.insert(
+            "active-owner.test".into(),
+            SiteConfig {
+                block: vec![RuleEntry::new("||tracker.test")],
+                ..Default::default()
+            },
+        );
+        let map = build_dnr_pattern_source_map(&cfg);
+        assert_eq!(
+            lookup_dnr_source_domain(&map, "block", "||tracker.test"),
+            "active-owner.test"
         );
     }
 

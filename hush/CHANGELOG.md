@@ -7,6 +7,47 @@ Format is loosely based on Keep-a-Changelog. Each release bumps
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-09
+
+### Sabotage audit fixes & correctness hardening
+- **Real V8 `Error().stack` self-test**: `mainworld.js` now probes a live
+  `new Error().stack` inside `__hushStackProbe` and validates the live V8
+  frame shape before deriving a test URL, instead of passing a hardcoded
+  synthetic string. Failures relay through `content.js` to
+  `background.rs` (`hush:selftest-failed`) so they surface in the popup's
+  bootstrap-errors banner. Exposed `URL` in `test/_harness.mjs` so
+  `node --test` no longer spams bogus self-test failures.
+- **Site-scoped DNR `allow` + aligned simulator**: `do_sync_dynamic_rules`
+  now sets `initiatorDomains: [domain]` on site-scoped `allow` rules
+  (while keeping `__global__` allows and all `block` rules global).
+  `simulate.rs::simulate_url` now walks all scopes for `block`,
+  `__global__` + matched site for `allow`/`neuter`/`silence`, and uses
+  host-only wildcard matching (`host_pattern_matches`) for `neuter` and
+  `silence` to match `mainworld.js::matchesHostPattern`.
+- **Enforced `SignalPayload` validation & dead code removal**: deleted
+  unreachable `src/main_world.rs` and dead WASM-swap scaffolding in
+  `mainworld.js`, added `NavFp` / `ClipboardFp` / `NewApiProbe` variants
+  plus `SignalPayload::into_js_call`, and wired `background.rs::handle_js_calls`
+  to validate incoming batches against `SignalPayload` with loud error
+  logging instead of silently dropping malformed entries.
+- **Accurate scope attribution for `spoof` / `neuter` / `silence` hits**:
+  `content.js` now tracks authoring scope (`__global__` vs site key) for
+  all five content/main-world actions (`hide`, `remove`, `spoof`,
+  `neuter`, `silence`) and sends `scope` on hit relays; `background.rs`
+  honors it via `bg_logic::resolve_event_scope` instead of blaming
+  global hits on the current site.
+- **DNR rehydration trailing-`^` fix**: extracted `bg_logic::normalize_dnr_pattern`,
+  `build_dnr_pattern_source_map`, and `lookup_dnr_source_domain` so
+  trailing `^` is normalized on both insert and lookup and disabled rules
+  are skipped on SW cold-wake.
+- **Kill-switch dedup in detectors**: `detectors.rs` now suppresses
+  `beacon`, `clipboard-read`, and per-API `device-api-probe` (`bluetooth`,
+  `usb`, `hid`, `serial`) suggestions when the corresponding kill-switch
+  spoof tag is already active.
+- **Build hygiene**: removed ignored `panic = "abort"` from `[profile.bench]`
+  in `Cargo.toml`, synced `package.json` version to `0.12.1`, and updated
+  stale sections of `docs/architecture.md`.
+
 ### Tier 3 navigator-fp detector (Block)
 - New mainworld hook: `wrapPropertyGetter` factory patches
   accessor properties on `Navigator.prototype` and

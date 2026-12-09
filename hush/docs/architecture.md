@@ -112,10 +112,16 @@ Rules also carry optional metadata used by the log and the editor:
        object whose `width` depends only on text length, not
        font. Collapses cross-font width probing to one invariant
        value.
+     - Kill-switch kinds (recommended Global scope, shipped on by
+       default in `sites.json` and `profiles/brave-supplement.json`):
+       `sendbeacon` (returns `true` without firing),
+       `clipboard-read` (rejects with `NotAllowedError`), and
+       device-probe kills `bluetooth`, `usb`, `hid`, `serial`
+       (reject with `NotFoundError`).
    Lets the page keep rendering while killing the fingerprint's
-   entropy contribution. Opt-in per site via the `spoof` array
-   (kind tags) in SiteConfig. Each kind fires one spoof-hit
-   FirewallEvent per page.
+   entropy contribution. Opt-in per site (or Global for kill-switches)
+   via the `spoof` array (kind tags) in SiteConfig. Each kind fires
+   one spoof-hit FirewallEvent per page.
 
 ### Options UI: one flat table
 
@@ -155,11 +161,15 @@ there is no cross-action ordering beyond the Allow/Block override.
   config key (e.g. `reddit.com`) and evaluates on any tab whose
   hostname exactly matches or is a suffix of that key. A rule
   under `reddit.com` also applies on `www.reddit.com`,
-  `sh.reddit.com`, and `old.reddit.com`.
-- **Global** (planned, not yet shipped). The rule evaluates on
-  every tab. Useful for blanket bans on known-bad ad-network
-  hosts or session-replay vendors the user always wants killed.
-  Tracked as a separate stage in [roadmap.md](roadmap.md).
+  `sh.reddit.com`, and `old.reddit.com`. At the DNR layer, `block`
+  rules omit `initiatorDomains` (so cross-origin iframes are still
+  blocked globally), while site-scoped `allow` rules set
+  `initiatorDomains: [domain]` so per-site exceptions stay scoped
+  to that site and its subdomains.
+- **Global** (shipped, key `__global__`). The rule evaluates on
+  every tab, layered underneath site-scoped rules. Useful for
+  blanket bans on known-bad ad-network hosts, session-replay
+  vendors, or always-on API kill-switches.
 
 ### Match types
 
@@ -173,8 +183,10 @@ there is no cross-action ordering beyond the Allow/Block override.
   apply: prefer custom-element tag names and stable data attributes
   over utility-class chains.
 - **Kind tag** (for Spoof): a short string identifying which
-  fingerprint signal to neutralize. Currently supported:
-  `webgl-unmasked`, `canvas`, `audio`, `font-enum`.
+  fingerprint signal or API kill-switch to neutralize. Currently
+  supported: `webgl-unmasked`, `canvas`, `audio`, `font-enum`,
+  `sendbeacon`, `clipboard-read`, `bluetooth`, `usb`, `hid`,
+  `serial`.
 
 ### The rule-hit event
 
@@ -207,7 +219,7 @@ overrode a Block; an Allow match records the overridden rule's
 ### Log persistence
 
 The firewall log lives in `chrome.storage.session` under
-`"firewall_log"` as a single FIFO buffer of [`FirewallEvent`]
+`"firewallLog"` as a single FIFO buffer of [`FirewallEvent`]
 objects, capped at 10k entries (≈2MB, well under the 10MB quota).
 Every event carries `tabId` so the popup can pivot between
 "This tab" and "All tabs" views. The session-storage backing
@@ -355,9 +367,6 @@ extensions/hush/
     canon.rs                  URL canonicalization + pattern_keyword.
     suggestion.rs             build_suggestion + dedup diagnostic.
     learn.rs                  Per-signal teaching text.
-    main_world.rs             Rust runtime scaffolding (not loaded in
-                              practice — main world has no
-                              chrome.runtime.getURL for wasm).
     stack.rs                  Script-origin extraction from JS stacks.
   docs/
     architecture.md          This file.

@@ -157,6 +157,20 @@ pub(crate) fn spoof_kind_for_signal(signal_kind: &str) -> Option<&'static str> {
         "canvas-fp" => Some("canvas"),
         "audio-fp" => Some("audio"),
         "font-fp" => Some("font-enum"),
+        "beacon" => Some("sendbeacon"),
+        "clipboard-read" => Some("clipboard-read"),
+        _ => None,
+    }
+}
+
+/// Map a hardware device-API probe method name (as emitted by
+/// `mainworld.js`) to the kill-switch spoof tag that neutralizes it.
+pub(crate) fn spoof_kind_for_device_probe(method: &str) -> Option<&'static str> {
+    match method {
+        "Bluetooth.requestDevice" => Some("bluetooth"),
+        "USB.requestDevice" => Some("usb"),
+        "HID.requestDevice" => Some("hid"),
+        "Serial.requestPort" => Some("serial"),
         _ => None,
     }
 }
@@ -790,6 +804,7 @@ struct JsCallSummary {
     listener_types_by_origin: FastMap<String, ListenerInfo>,
     attention_types_by_origin: FastMap<String, ListenerInfo>,
     nav_fp_params_by_origin: FastMap<String, std::collections::BTreeSet<String>>,
+    device_probes_by_origin: FastMap<String, Vec<String>>,
     replay_vendors: FastMap<String, u32>,
     raf_waste_by_key: FastMap<String, RafWasteEntry>,
 }
@@ -848,6 +863,7 @@ fn summarize_js_calls(js_calls: &[JsCall]) -> JsCallSummary {
     let mut attention_types_by_origin: FastMap<String, ListenerInfo> = agg_map();
     let mut nav_fp_params_by_origin: FastMap<String, std::collections::BTreeSet<String>> =
         agg_map();
+    let mut device_probes_by_origin: FastMap<String, Vec<String>> = agg_map();
     let mut replay_vendors: FastMap<String, u32> = agg_map();
     let mut raf_waste_by_key: FastMap<String, RafWasteEntry> = agg_map();
 
@@ -922,6 +938,12 @@ fn summarize_js_calls(js_calls: &[JsCall]) -> JsCallSummary {
                         .insert(param.to_string());
                 }
             }
+            "new-api-probe" => {
+                device_probes_by_origin
+                    .entry(origin.clone())
+                    .or_default()
+                    .push(c.method.clone().unwrap_or_default());
+            }
             "canvas-draw" => {
                 let sel = c.canvas_sel.clone().unwrap_or_else(|| "canvas".to_string());
                 let key = format!("{origin}|{sel}");
@@ -953,6 +975,7 @@ fn summarize_js_calls(js_calls: &[JsCall]) -> JsCallSummary {
         listener_types_by_origin,
         attention_types_by_origin,
         nav_fp_params_by_origin,
+        device_probes_by_origin,
         replay_vendors,
         raf_waste_by_key,
     }
@@ -1150,21 +1173,28 @@ pub(crate) fn detect_from_js_calls(ctx: &DetectCtx, js_calls: &[JsCall]) -> Vec<
     // API exists on the browser / OS) and legit uses are rare and
     // contextual. One call → block suggestion for the calling
     // origin. Confidence 90.
-    if let Some(origins) = s.origins_by_kind.get("new-api-probe") {
-        for (origin, &cnt) in origins {
-            if origin.is_empty() {
-                continue;
-            }
-            emit_origin_block(
-                ctx,
-                &mut out,
-                origin,
-                format!("hardware-device API probe ({cnt} requestDevice / requestPort calls)"),
-                90,
-                "device-api-probe",
-                LearnKind::DeviceApiProbe,
-            );
+    for (origin, methods) in &s.device_probes_by_origin {
+        if origin.is_empty() {
+            continue;
         }
+        let uncovered = methods
+            .iter()
+            .filter(|m| {
+                !spoof_kind_for_device_probe(m.as_str()).is_some_and(|tag| ctx.has_spoof(tag))
+            })
+            .count();
+        if uncovered == 0 {
+            continue;
+        }
+        emit_origin_block(
+            ctx,
+            &mut out,
+            origin,
+            format!("hardware-device API probe ({uncovered} requestDevice / requestPort calls)"),
+            90,
+            "device-api-probe",
+            LearnKind::DeviceApiProbe,
+        );
     }
 
     // Clipboard read: any call to navigator.clipboard.readText() from
@@ -1979,5 +2009,76 @@ mod tests {
             .collect();
         let out = detect_from_js_calls(&ctx("site.test"), &calls);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn sendbeacon_kill_switch_suppresses_beacon_suggestion() {
+        let mut c = ctx("site.test");
+        c.existing_spoof = Arc::from(["sendbeacon".to_string()]);
+        let res = vec![resource(
+            "https://telemetry.other.test/b",
+            "telemetry.other.test",
+            "beacon",
+            0,
+        )];
+        let out = detect_beacon(&c, &res);
+        assert!(
+            out.is_empty(),
+            "sendbeacon kill-switch should suppress beacon block suggestions"
+        );
+    }
+
+    #[test]
+    fn clipboard_read_kill_switch_suppresses_clipboard_suggestion() {
+        let mut c = ctx("site.test");
+        c.existing_spoof = Arc::from(["clipboard-read".to_string()]);
+        let calls = vec![JsCall {
+            kind: "clipboard-fp".into(),
+            t: "2026-04-19T12:00:00.000Z".into(),
+            stack: vec!["at sniff (https://clip.test/s.js:1:1)".into()],
+            method: Some("readText".into()),
+            ..Default::default()
+        }];
+        let out = detect_from_js_calls(&c, &calls);
+        assert!(
+            out.is_empty(),
+            "clipboard-read kill-switch should suppress clipboard block suggestions"
+        );
+    }
+
+    #[test]
+    fn device_api_kill_switches_suppress_matching_probes_only() {
+        let calls = vec![
+            JsCall {
+                kind: "new-api-probe".into(),
+                t: "2026-04-19T12:00:00.000Z".into(),
+                stack: vec!["at probe (https://hw.test/p.js:1:1)".into()],
+                method: Some("Bluetooth.requestDevice".into()),
+                ..Default::default()
+            },
+            JsCall {
+                kind: "new-api-probe".into(),
+                t: "2026-04-19T12:00:01.000Z".into(),
+                stack: vec!["at probe (https://hw.test/p.js:1:1)".into()],
+                method: Some("USB.requestDevice".into()),
+                ..Default::default()
+            },
+        ];
+
+        // Only bluetooth killed: USB still surfaces (1 uncovered call).
+        let mut partial = ctx("site.test");
+        partial.existing_spoof = Arc::from(["bluetooth".to_string()]);
+        let out_partial = detect_from_js_calls(&partial, &calls);
+        assert_eq!(out_partial.len(), 1);
+        assert!(out_partial[0].reason.contains("1 requestDevice"));
+
+        // Both bluetooth and usb killed: suppressed completely.
+        let mut full = ctx("site.test");
+        full.existing_spoof = Arc::from(["bluetooth".to_string(), "usb".to_string()]);
+        let out_full = detect_from_js_calls(&full, &calls);
+        assert!(
+            out_full.is_empty(),
+            "all probed device APIs killed -> suggestion should be suppressed"
+        );
     }
 }

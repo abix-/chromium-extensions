@@ -212,6 +212,15 @@
     }
   });
 
+  const GLOBAL_KEY = "__global__";
+  const scopeOf = {};
+  let siteScopeKey = null;
+  function scopeForRule(action, value) {
+    return scopeOf[action + "::" + value]
+      || siteScopeKey
+      || GLOBAL_KEY;
+  }
+
   // Spoof-hit relay: main-world dispatches __hush_spoof_hit__ when a
   // fingerprint read is neutralized. Forward to background as a
   // firewall event so the log shows spoof rules firing uniformly
@@ -220,11 +229,13 @@
   document.addEventListener("__hush_spoof_hit__", (ev) => {
     const d = ev && ev.detail;
     if (!d || typeof d !== "object") return;
+    const kind = String(d.kind || "");
     try {
       const p = chrome.runtime.sendMessage({
         type: "hush:spoof-hit",
         t: String(d.t || new Date().toISOString()),
-        kind: String(d.kind || "")
+        kind,
+        scope: scopeForRule("spoof", kind)
       });
       if (p && typeof p.catch === "function") p.catch(() => {});
     } catch (e) { /* extension context gone */ }
@@ -233,23 +244,36 @@
   // Neuter + silence hit relays. Same shape as spoof-hit:
   // mainworld dedups per (origin, page), fires at most once per
   // matching origin per page load.
-  function relayHit(type, d) {
+  function relayHit(type, action, d) {
     if (!d || typeof d !== "object") return;
+    const match = String(d.match || "");
     try {
       const p = chrome.runtime.sendMessage({
         type,
         t: String(d.t || new Date().toISOString()),
         origin: String(d.origin || ""),
-        match: String(d.match || "")
+        match,
+        scope: scopeForRule(action, match)
       });
       if (p && typeof p.catch === "function") p.catch(() => {});
     } catch (e) { /* extension context gone */ }
   }
   document.addEventListener("__hush_neuter_hit__", (ev) => {
-    relayHit("hush:neuter-hit", ev && ev.detail);
+    relayHit("hush:neuter-hit", "neuter", ev && ev.detail);
   });
   document.addEventListener("__hush_silence_hit__", (ev) => {
-    relayHit("hush:silence-hit", ev && ev.detail);
+    relayHit("hush:silence-hit", "silence", ev && ev.detail);
+  });
+  document.addEventListener("__hush_selftest_failed__", (ev) => {
+    const d = ev && ev.detail;
+    const msg = (d && typeof d === "object" && d.msg) ? String(d.msg) : "mainworld stack self-test failed";
+    try {
+      const p = chrome.runtime.sendMessage({
+        type: "hush:selftest-failed",
+        msg
+      });
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } catch (e) { /* extension context gone */ }
   });
 
   // --------------------------------------------------------------
@@ -346,7 +370,6 @@
   // convert those. This reader is defensive for the window where
   // migration hasn't landed yet (first page load after upgrade):
   // string entries are treated as `{value: s}`.
-  const GLOBAL_KEY = "__global__";
   function ruleValue(e) {
     if (typeof e === "string") return e;
     if (e && typeof e === "object") return String(e.value || "");
@@ -390,28 +413,28 @@
     silence: mergeArrays(globalCfg && globalCfg.silence, siteCfg && siteCfg.silence),
     spoof:   mergeArrays(globalCfg && globalCfg.spoof,   siteCfg && siteCfg.spoof)
   };
-  // Build a selector -> originating-scope map so the firewall-log
-  // event stream can attribute each hit back to the same row the
-  // rule enumeration shows. Without this, the popup's FirewallLog
-  // component shows the rule under its authoring scope (e.g.
-  // `__global__`) but records events under the site scope, producing
-  // confusing "double entry" rows (one rule with 0 hits + an orphan
-  // event row for the site scope). Site-scoped rules win when a
-  // selector appears in both layers (most-specific scope wins).
-  const scopeOf = {};
-  const siteScopeKey = match ? match.key : null;
+  // Build a rule -> originating-scope map for every content/mainworld
+  // action (hide, remove, spoof, neuter, silence) so the firewall-log
+  // event stream attributes each hit back to the same row the rule
+  // enumeration shows. Site-scoped rules win when a value appears in
+  // both layers (most-specific scope wins).
+  siteScopeKey = match ? match.key : null;
   if (globalCfg) {
-    for (const s of toValueList(globalCfg.hide))   scopeOf["hide::"   + s] = GLOBAL_KEY;
-    for (const s of toValueList(globalCfg.remove)) scopeOf["remove::" + s] = GLOBAL_KEY;
+    for (const s of toValueList(globalCfg.hide))    scopeOf["hide::"    + s] = GLOBAL_KEY;
+    for (const s of toValueList(globalCfg.remove))  scopeOf["remove::"  + s] = GLOBAL_KEY;
+    for (const s of toValueList(globalCfg.spoof))   scopeOf["spoof::"   + s] = GLOBAL_KEY;
+    for (const s of toValueList(globalCfg.neuter))  scopeOf["neuter::"  + s] = GLOBAL_KEY;
+    for (const s of toValueList(globalCfg.silence)) scopeOf["silence::" + s] = GLOBAL_KEY;
   }
   if (siteScopeKey && siteCfg) {
-    for (const s of toValueList(siteCfg.hide))   scopeOf["hide::"   + s] = siteScopeKey;
-    for (const s of toValueList(siteCfg.remove)) scopeOf["remove::" + s] = siteScopeKey;
+    for (const s of toValueList(siteCfg.hide))    scopeOf["hide::"    + s] = siteScopeKey;
+    for (const s of toValueList(siteCfg.remove))  scopeOf["remove::"  + s] = siteScopeKey;
+    for (const s of toValueList(siteCfg.spoof))   scopeOf["spoof::"   + s] = siteScopeKey;
+    for (const s of toValueList(siteCfg.neuter))  scopeOf["neuter::"  + s] = siteScopeKey;
+    for (const s of toValueList(siteCfg.silence)) scopeOf["silence::" + s] = siteScopeKey;
   }
   function scopeForSelector(action, selector) {
-    return scopeOf[action + "::" + selector]
-      || siteScopeKey
-      || GLOBAL_KEY;
+    return scopeForRule(action, selector);
   }
   log(location.hostname, "- matched:", matchedDomain,
       "global:", globalCfg ? "yes" : "no",

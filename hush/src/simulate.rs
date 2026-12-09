@@ -62,49 +62,44 @@ pub fn simulate_url(config: &Config, site_host: &str, url: &str) -> Vec<RuleMatc
     }
 
     let site_key = resolve_site_key(config, site_host);
+    let (url_host, _) = split_url_host_path(url_trimmed);
 
-    // Walk global and site configs; emit one RuleMatch per matching
-    // rule.  Scope label is the authoring key (global or site).
-    let scopes: &[(&str, Option<&str>)] = &[
-        (GLOBAL_SCOPE_KEY, Some(GLOBAL_SCOPE_KEY)),
-        ("<site>", site_key.as_deref()),
-    ];
-    for (label, key) in scopes {
-        let Some(key) = key else {
-            continue;
-        };
+    // 1. Block rules (priority 1): DNR installs ALL block rules across
+    //    every scope globally (no initiatorDomains, because cross-origin
+    //    iframes broke site-scoped blocking). Walk every scope in config
+    //    so simulation matches real DNR enforcement.
+    for (scope, cfg) in config.iter() {
+        for entry in &cfg.block {
+            if url_filter_matches(&entry.value, url_trimmed) {
+                out.push(build_match(scope, "block", entry, 1));
+            }
+        }
+    }
+
+    // 2. Allow (priority 2), Neuter (0), and Silence (0): scoped to
+    //    `__global__` + the matched `site_key` (DNR sets initiatorDomains
+    //    on site-scoped Allow rules; content.js merges `__global__` +
+    //    site for Neuter/Silence).
+    let scopes: &[Option<&str>] = &[Some(GLOBAL_SCOPE_KEY), site_key.as_deref()];
+    for key in scopes.iter().flatten() {
         let Some(cfg) = config.get(*key) else {
             continue;
         };
-        let scope_label = if *label == "<site>" {
-            key.to_string()
-        } else {
-            (*label).to_string()
-        };
-        // block (priority 1) + allow (priority 2). Both operate on
-        // the full URL.
-        for entry in &cfg.block {
-            if url_filter_matches(&entry.value, url_trimmed) {
-                out.push(build_match(&scope_label, "block", entry, 1));
-            }
-        }
         for entry in &cfg.allow {
             if url_filter_matches(&entry.value, url_trimmed) {
-                out.push(build_match(&scope_label, "allow", entry, 2));
+                out.push(build_match(key, "allow", entry, 2));
             }
         }
-        // neuter + silence. Operate on the initiating-script
-        // origin, which for the simulator means the host of the
-        // URL under test. Priority 0 so they don't compete with
-        // block/allow for the DNR winner.
+        // Neuter + Silence operate on the initiating-script host with
+        // `*` wildcard support, mirroring mainworld.js::matchesHostPattern.
         for entry in &cfg.neuter {
-            if url_filter_matches(&entry.value, url_trimmed) {
-                out.push(build_match(&scope_label, "neuter", entry, 0));
+            if host_pattern_matches(&url_host, &entry.value) {
+                out.push(build_match(key, "neuter", entry, 0));
             }
         }
         for entry in &cfg.silence {
-            if url_filter_matches(&entry.value, url_trimmed) {
-                out.push(build_match(&scope_label, "silence", entry, 0));
+            if host_pattern_matches(&url_host, &entry.value) {
+                out.push(build_match(key, "silence", entry, 0));
             }
         }
     }
@@ -266,6 +261,80 @@ fn host_matches(url_host: &str, pat_host: &str) -> bool {
         return true;
     }
     url_host.ends_with(&format!(".{pat_host}"))
+}
+
+/// Host-anchor pattern matcher mirroring `mainworld.js::matchesHostPattern`
+/// for `neuter` and `silence` rules:
+/// - `||host` / `||host^`: exact host or subdomain match (with `*` wildcard support)
+/// - `*` wildcard: zero or more of any char
+/// - bare pattern: substring match on host
+pub fn host_pattern_matches(host: &str, raw_filter: &str) -> bool {
+    let host = host.trim();
+    let raw = raw_filter.trim();
+    if host.is_empty() || raw.is_empty() {
+        return false;
+    }
+    let (anchored, rest) = match raw.strip_prefix("||") {
+        Some(r) => (true, r),
+        None => (false, raw),
+    };
+    let pat = rest.strip_suffix('^').unwrap_or(rest);
+    if pat.is_empty() {
+        return false;
+    }
+    if !pat.contains('*') {
+        return if anchored {
+            host_matches(host, pat)
+        } else {
+            host.contains(pat)
+        };
+    }
+    if anchored {
+        // Anchored wildcard matches either the full host or any subdomain suffix.
+        if wildcard_full_match(pat, host) {
+            return true;
+        }
+        for (i, c) in host.char_indices() {
+            if c == '.' && wildcard_full_match(pat, &host[i + 1..]) {
+                return true;
+            }
+        }
+        false
+    } else {
+        wildcard_contains(pat, host)
+    }
+}
+
+fn wildcard_full_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn wildcard_contains(pat: &str, text: &str) -> bool {
+    let wrapped = format!("*{pat}*");
+    wildcard_full_match(&wrapped, text)
 }
 
 #[cfg(test)]
@@ -442,5 +511,76 @@ mod tests {
         let matches = simulate_url(&cfg, "m.site.test", "https://tracker.test/x");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].scope, "site.test");
+    }
+
+    #[test]
+    fn simulate_url_block_under_other_site_still_fires_globally() {
+        // DNR installs all block rules globally (no initiatorDomains).
+        // Simulating on unrelated.test must still surface a block rule
+        // authored under reddit.com.
+        let mut cfg = Config::new();
+        cfg.insert(
+            "reddit.com".into(),
+            SiteConfig {
+                block: vec![RuleEntry::new("||tracker.test")],
+                ..Default::default()
+            },
+        );
+        let matches = simulate_url(&cfg, "unrelated.test", "https://tracker.test/x");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].action, "block");
+        assert_eq!(matches[0].scope, "reddit.com");
+        assert!(matches[0].is_winner);
+    }
+
+    #[test]
+    fn simulate_url_site_scoped_allow_does_not_leak_to_other_sites() {
+        // DNR sets initiatorDomains on site-scoped allow rules.
+        // An allow under reddit.com must NOT override a global block
+        // when simulating example.com.
+        let mut cfg = Config::new();
+        cfg.insert(
+            GLOBAL_SCOPE_KEY.into(),
+            SiteConfig {
+                block: vec![RuleEntry::new("||doubleclick.net")],
+                ..Default::default()
+            },
+        );
+        cfg.insert(
+            "reddit.com".into(),
+            SiteConfig {
+                allow: vec![RuleEntry::new("||doubleclick.net/adx/")],
+                ..Default::default()
+            },
+        );
+        let on_other = simulate_url(&cfg, "example.com", "https://doubleclick.net/adx/ad");
+        assert_eq!(on_other.len(), 1);
+        assert_eq!(on_other[0].action, "block");
+        assert!(on_other[0].is_winner);
+
+        let on_reddit = simulate_url(&cfg, "www.reddit.com", "https://doubleclick.net/adx/ad");
+        let winner = on_reddit.iter().find(|m| m.is_winner).unwrap();
+        assert_eq!(winner.action, "allow");
+        assert_eq!(winner.scope, "reddit.com");
+    }
+
+    #[test]
+    fn simulate_url_neuter_and_silence_support_wildcards_on_host() {
+        let mut cfg = Config::new();
+        cfg.insert(
+            GLOBAL_SCOPE_KEY.into(),
+            SiteConfig {
+                neuter: vec![RuleEntry::new("||*.ads.example.com")],
+                silence: vec![RuleEntry::new("*hotjar*")],
+                ..Default::default()
+            },
+        );
+        let m1 = simulate_url(&cfg, "site.test", "https://tracker.ads.example.com/s.js");
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m1[0].action, "neuter");
+
+        let m2 = simulate_url(&cfg, "site.test", "https://static.hotjar.com/c/hotjar.js");
+        assert_eq!(m2.len(), 1);
+        assert_eq!(m2[0].action, "silence");
     }
 }

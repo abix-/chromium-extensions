@@ -1,32 +1,17 @@
-// Hush main-world hooks (Stage 3: hybrid with Rust-installed wrappers).
+// Hush main-world hooks.
 //
-// Runs in the page's own JS context at document_start. The approved
-// plan (docs/roadmap.md Stage 3) calls for Rust to re-patch prototype
-// methods via Reflect::set + Closure; that needs a JS-side `this`-
-// capturing factory because wasm-bindgen closures can't forward
-// implicit `this`. `makeWrapper` below is that factory (one line of
-// logic). Rust calls it for each hook and handles everything else.
-//
-// Why two install phases:
-// - Synchronous stubs at document_start keep events off the floor
-//   during the async WASM load (inline <head> scripts would otherwise
-//   fire before any hook exists).
-// - Once WASM is ready, Rust's `hush_install_from_js` swaps the
-//   "simple" prototype methods (canvas FP, WebGL FP, font FP) for
-//   Rust-backed wrappers and drains the stub queue through the typed
-//   SignalPayload validator.
-// - The "complex" hooks (fetch, XHR, sendBeacon, WebSocket.send,
-//   OfflineAudioContext constructor, addEventListener density filter,
-//   canvas-draw visibility sampler, replay-global poll) stay JS-
-//   installed because each needs custom argument extraction that's
-//   cheaper in JS than bouncing across the wasm boundary.
+// Runs in the page's own JS context at document_start. Because MV3
+// main-world scripts have no chrome.runtime.getURL and strict page
+// CSPs can block WASM in content scripts, these hooks stay pure JS
+// and emit observations via CustomEvent("__hush_call__") to the
+// isolated-world content script, which batches them to the Rust/WASM
+// service worker where every payload is validated against the typed
+// `SignalPayload` enum in `src/types.rs`.
 
 (() => {
   // ---- Shared state ------------------------------------------------------
   const MAX_QUEUE = 2000;
   const q = (window.__hush_stub_q__ = []);
-  let wasmMod = null;
-  let wasmReady = false;
 
   // Emitted-spoof-kinds dedup. Per-page: mainworld.js runs fresh on
   // every navigation, so the set resets naturally. One FirewallEvent
@@ -142,36 +127,69 @@
     return "";
   }
 
+  // Runtime self-test for the V8 stack-frame format. The parser in
+  // stackOriginHost assumes V8 formats frames as
+  // `    at name (url:line:col)`. V8 has changed this format before
+  // and could again; without checking a real `new Error().stack`,
+  // a format change would break attribution silently.
+  //
+  // We call a named probe function that captures a live
+  // `new Error().stack`, verify the live V8 delimiter shape
+  // (`at __hushStackProbe (path:L:C)`), substitute a synthetic
+  // https:// URL into that live V8 frame, and assert
+  // `stackOriginHost` extracts the host. Pure helper exposed on
+  // `__hush_mainworld__` so unit tests can exercise failure paths.
+  function runStackSelfTest(rawStack) {
+    const lines = String(rawStack || "").split("\n");
+    const probeLine = lines.find(l => l.indexOf("__hushStackProbe") >= 0);
+    if (!probeLine) {
+      return {
+        reason: "probe function missing from Error().stack",
+        rawStack: String(rawStack || "").slice(0, 300)
+      };
+    }
+    const m = /at\s+__hushStackProbe\s+\((.+):\d+:\d+\)/.exec(probeLine);
+    if (!m) {
+      return {
+        reason: "unexpected V8 stack-frame format",
+        frame: probeLine
+      };
+    }
+    const derived = probeLine.replace(m[1], "https://hush.selfcheck.invalid/probe.js");
+    const got = stackOriginHost([derived]);
+    if (got !== "hush.selfcheck.invalid") {
+      return {
+        reason: "stackOriginHost failed to parse live-derived V8 frame",
+        expected: "hush.selfcheck.invalid",
+        got,
+        frame: derived
+      };
+    }
+    return null;
+  }
+
   // Test-reachable surface for the cross-language stack-origin
   // contract test (see hush/test/stack_origin.test.mjs) and the
   // host-pattern match tests (see hush/test/host_pattern.test.mjs).
   // Same exposure pattern as `window.__hush_stub_q__` below. Page
-  // JS can read it but can't do anything destructive - both are
+  // JS can read it but can't do anything destructive - all are
   // pure functions of their arguments.
-  try { window.__hush_mainworld__ = { stackOriginHost }; } catch (e) {}
+  try { window.__hush_mainworld__ = { stackOriginHost, runStackSelfTest }; } catch (e) {}
 
-  // Runtime self-test for the V8 stack-frame format. The parser in
-  // stackOriginHost assumes V8 formats frames as
-  // `    at name (https://host/path:line:col)`. V8 has changed
-  // this format before and could again; without this check, a
-  // format change would break attribution silently (every call
-  // gets an empty origin, but nothing flags the regression).
-  //
-  // The check synthesizes a known V8-shaped frame and asserts the
-  // host comes back correctly. If it doesn't, log loud to DevTools
-  // so a maintainer sees the failure before users file bugs about
-  // missed detections. Only runs once at load and writes at most
-  // one console.warn on failure.
   try {
-    const synth = "    at selfcheck (https://hush.selfcheck.invalid/probe.js:1:1)";
-    const got = stackOriginHost([synth]);
-    if (got !== "hush.selfcheck.invalid") {
-      console.warn(
-        "[Hush] stack-origin self-test FAILED. V8 stack-frame format may have changed.",
-        "expected 'hush.selfcheck.invalid', got:", got,
-        "from synthetic frame:", synth
-      );
-      try { window.__hush_stack_selftest_failed__ = { expected: "hush.selfcheck.invalid", got, frame: synth }; } catch (_) {}
+    const liveStack = (function __hushStackProbe() {
+      return new Error().stack || "";
+    })();
+    const failure = runStackSelfTest(liveStack);
+    if (failure) {
+      const msg = failure.reason + (failure.frame ? " (" + failure.frame + ")" : "");
+      console.warn("[Hush] stack-origin self-test FAILED:", failure);
+      try { window.__hush_stack_selftest_failed__ = failure; } catch (_) {}
+      try {
+        document.dispatchEvent(new CustomEvent("__hush_selftest_failed__", {
+          detail: { msg }
+        }));
+      } catch (_) {}
     }
   } catch (e) {
     try { console.warn("[Hush] stack-origin self-test threw:", e); } catch (_) {}
@@ -298,61 +316,19 @@
     q.push(detail);
     if (q.length > MAX_QUEUE) q.splice(0, q.length - MAX_QUEUE);
     // Dispatch a CustomEvent to the isolated-world content script,
-    // which runs WASM and validates every payload against the typed
-    // `SignalPayload` union on receipt. The main world cannot itself
-    // load the WASM bundle (no `chrome.runtime.getURL` here), so
-    // validation happens entirely on the other side of this event.
+    // which batches observations to the Rust/WASM service worker.
+    // `background.rs::handle_js_calls` validates every event against
+    // the typed `SignalPayload` enum and logs any schema violation.
     try {
       document.dispatchEvent(new CustomEvent("__hush_call__", { detail }));
     } catch (e) { /* CustomEvent may fail in deeply-strict contexts */ }
   }
 
-  // Originals the stubs replace - kept so Rust's install_from_js can
-  // rewire prototypes with Rust-backed wrappers that still forward to
-  // the real implementations. Key format: "ProtoName.method".
-  const orig = {};
-  function captureOrig(proto, name) {
-    const key = proto.constructor && proto.constructor.name
-      ? `${proto.constructor.name}.${name}`
-      : `?${name}`;
-    orig[key] = proto[name];
-    return orig[key];
-  }
-
-  // ---- makeWrapper JS factory (see module doc) ---------------------------
-  //
-  // Given a Rust dispatch function + the original method + a kind tag,
-  // return a `this`-capturing wrapper. The wrapper:
-  //   - captures `this`, `arguments`, and stack
-  //   - calls rustDispatch(this, { args, stack, ...kindExtras })
-  //     where rustDispatch builds + validates + dispatches the
-  //     SignalPayload
-  //   - forwards to the original with the original `this` + args
-  //
-  // ONE line of JS that wasm-bindgen cannot provide on its own
-  // because Rust closures don't see JS `this`.
-  function makeWrapper(rustDispatch, origFn, kindTag) {
-    return function hushRustBacked() {
-      const args = Array.prototype.slice.call(arguments);
-      const call = { args, stack: cap() };
-      if (kindTag === "font-fp") {
-        try { call.font = this.font || ""; } catch (e) { call.font = ""; }
-      }
-      try { rustDispatch.call(null, this, call); } catch (e) { /* never break the page */ }
-      return origFn.apply(this, args);
-    };
-  }
-
-  // ---- Synchronous stubs at document_start -------------------------------
-  //
-  // These cover both the methods Rust will later re-patch (canvas FP,
-  // WebGL FP, font FP) and the complex ones Rust won't (fetch/XHR/etc).
-  // Every stub emits through emit() which queues pre-WASM and calls
-  // dispatchHook post-WASM.
+  // ---- Main-world prototype hooks at document_start ----------------------
 
   // fetch
   try {
-    const _fetch = captureOrig(window, "fetch");
+    const _fetch = window.fetch;
     window.fetch = function hushFetch(input, init) {
       const stack = cap();
       try {
@@ -382,8 +358,8 @@
 
   // XMLHttpRequest
   try {
-    const _open = captureOrig(XMLHttpRequest.prototype, "open");
-    const _send = captureOrig(XMLHttpRequest.prototype, "send");
+    const _open = XMLHttpRequest.prototype.open;
+    const _send = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function hushXhrOpen(method, url) {
       try { this.__hush_method = method; this.__hush_url = url; } catch (e) {}
       return _open.apply(this, arguments);
@@ -431,7 +407,6 @@
   try {
     if (navigator.sendBeacon) {
       const _sendBeacon = navigator.sendBeacon.bind(navigator);
-      orig["Navigator.sendBeacon"] = _sendBeacon;
       navigator.sendBeacon = function hushSendBeacon(url, body) {
         const stack = cap();
         try {
@@ -471,7 +446,7 @@
 
   // WebSocket.send
   try {
-    const _wsSend = captureOrig(WebSocket.prototype, "send");
+    const _wsSend = WebSocket.prototype.send;
     WebSocket.prototype.send = function hushWsSend(data) {
       try {
         emit({
@@ -493,7 +468,7 @@
   // across users. Opt-in per site since legitimate uses (image
   // resize, drawing tools, thumbnail export) would break.
   try {
-    const _toDataURL = captureOrig(HTMLCanvasElement.prototype, "toDataURL");
+    const _toDataURL = HTMLCanvasElement.prototype.toDataURL;
     HTMLCanvasElement.prototype.toDataURL = function hushToDataURL() {
       try { emit({ kind: "canvas-fp", method: "toDataURL", stack: cap() }); } catch (e) {}
       if (hasSpoofTag("canvas")) {
@@ -505,7 +480,7 @@
   } catch (e) {}
   try {
     if (HTMLCanvasElement.prototype.toBlob) {
-      const _toBlob = captureOrig(HTMLCanvasElement.prototype, "toBlob");
+      const _toBlob = HTMLCanvasElement.prototype.toBlob;
       HTMLCanvasElement.prototype.toBlob = function hushToBlob(cb) {
         try { emit({ kind: "canvas-fp", method: "toBlob", stack: cap() }); } catch (e) {}
         if (hasSpoofTag("canvas")) {
@@ -540,7 +515,7 @@
   // for opt-in spoof.
   try {
     if (typeof CanvasRenderingContext2D !== "undefined") {
-      const _getImageData = captureOrig(CanvasRenderingContext2D.prototype, "getImageData");
+      const _getImageData = CanvasRenderingContext2D.prototype.getImageData;
       CanvasRenderingContext2D.prototype.getImageData = function hushGetImageData(x, y, w, h) {
         try { emit({ kind: "canvas-fp", method: "getImageData", stack: cap() }); } catch (e) {}
         if (hasSpoofTag("canvas")) {
@@ -553,7 +528,7 @@
         }
         return _getImageData.apply(this, arguments);
       };
-      const _measureText = captureOrig(CanvasRenderingContext2D.prototype, "measureText");
+      const _measureText = CanvasRenderingContext2D.prototype.measureText;
       CanvasRenderingContext2D.prototype.measureText = function hushMeasureText(text) {
         try {
           emit({
@@ -605,7 +580,7 @@
   // by the time any page script invokes WebGL.
   const wrapGLStub = (proto) => {
     if (!proto || !proto.getParameter) return;
-    const origFn = captureOrig(proto, "getParameter");
+    const origFn = proto.getParameter;
     proto.getParameter = function hushGLGetParameter(param) {
       try {
         emit({
@@ -646,7 +621,7 @@
       HushOAC.prototype.constructor = HushOAC;
       window.OfflineAudioContext = HushOAC;
 
-      const _startRendering = captureOrig(OrigOAC.prototype, "startRendering");
+      const _startRendering = OrigOAC.prototype.startRendering;
       if (_startRendering) {
         OrigOAC.prototype.startRendering = function hushStartRendering() {
           if (hasSpoofTag("audio")) {
@@ -758,7 +733,7 @@
   try {
     if (typeof Clipboard !== "undefined" && Clipboard.prototype
         && typeof Clipboard.prototype.readText === "function") {
-      const _readText = captureOrig(Clipboard.prototype, "readText");
+      const _readText = Clipboard.prototype.readText;
       Clipboard.prototype.readText = function hushReadText() {
         try {
           emit({
@@ -816,7 +791,7 @@
   function wrapDeviceApi(proto, methodName, tag, spoofKind) {
     try {
       if (proto && typeof proto[methodName] === "function") {
-        const _orig = captureOrig(proto, methodName);
+        const _orig = proto[methodName];
         proto[methodName] = function hushDeviceApi() {
           try {
             emit({
@@ -864,7 +839,7 @@
 
   // addEventListener density (stays JS-only - needs `this === document` filter)
   try {
-    const _addEventListener = captureOrig(EventTarget.prototype, "addEventListener");
+    const _addEventListener = EventTarget.prototype.addEventListener;
     const REPLAY_EVENT_TYPES = new Set([
       "mousemove", "mousedown", "mouseup", "click",
       "keydown", "keyup", "keypress", "input",
@@ -1032,9 +1007,8 @@
   }
 
   // Main-world WASM load is intentionally absent: content_scripts with
-  // world: "MAIN" do not have access to chrome.runtime.getURL, so there's
-  // no way to resolve the WASM URL from here. The JS stubs above
-  // dispatch `__hush_call__` CustomEvents via `emit()` directly to the
-  // isolated-world content script, which runs WASM and validates every
-  // payload against the typed `SignalPayload` union on receipt.
+  // world: "MAIN" do not have access to chrome.runtime.getURL. These
+  // hooks dispatch `__hush_call__` CustomEvents to `content.js`, which
+  // relays batches to the Rust/WASM service worker (`background.rs`),
+  // where every observation is validated against `SignalPayload`.
 })();
