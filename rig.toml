@@ -10,3 +10,15 @@ checks = [
     "cargo test --lib",
     "cargo check --target wasm32-unknown-unknown",
 ]
+
+[target.filter-anything-everywhere]
+kind = "command"
+workdir = "filter-anything-everywhere"
+build_cmd = "npx --no-install rollup -c"
+dist_format = "zip"
+dist_dir = "filter-anything-everywhere/build"
+dist_name = "extension"
+sync_dirs = [
+    { src = "filter-anything-everywhere/extension", dst = ".", exclude = ["*.ts", ".DS_Store"] },
+    { src = "filter-anything-everywhere/build/extension", dst = "." },
+]
