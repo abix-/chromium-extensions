@@ -1,0 +1,12 @@
+default = "hush"
+
+[target.hush]
+kind = "wasm-pack"
+workdir = "hush"
+wasm_target = "web"
+checks = [
+    "cargo fmt --all -- --check",
+    "cargo clippy --all-targets -- -D warnings",
+    "cargo test --lib",
+    "cargo check --target wasm32-unknown-unknown",
+]
