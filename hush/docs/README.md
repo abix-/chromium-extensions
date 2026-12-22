@@ -18,7 +18,7 @@ Each case study documents:
 
 ## Planning
 
-- [roadmap.md](roadmap.md) - prioritized list of what's next. Items get removed when shipped; rollout notes land in CHANGELOG / history.
+- [roadmap.md](roadmap.md) - prioritized list of what's next. Items get removed when shipped; release notes are on the GitHub release.
 - [completed.md](completed.md) - snapshot of current user-facing features.
 - [history.md](history.md) - retired rollout notes.
 - [architecture.md](architecture.md) - mental model, rule shape, runtime data flow.

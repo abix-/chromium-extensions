@@ -61,7 +61,7 @@ const TS_ECOSYSTEM_RULES = {
   ...prettierConfig.rules,
   "prettier/prettier": "error",
   indent: ["error", 2, { SwitchCase: 1 }],
-  // Fork convention (see CHANGELOG.md): @ts-ignore with a
+  // Fork convention: @ts-ignore with a
   // description is accepted in cases where @ts-expect-error would
   // fire as unused-directive under the permissive @types/chrome
   // typing. Default rule config forbids @ts-ignore outright;

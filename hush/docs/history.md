@@ -401,4 +401,4 @@ fixed it.
 - **0.2.0**: Behavioral suggestions detector with opt-in toggle.
 - **0.1.0**: Initial release. Three layers + two-pane options editor.
 
-Dated release notes live in [../CHANGELOG.md](../CHANGELOG.md).
+Release notes for new versions are on the GitHub release.
