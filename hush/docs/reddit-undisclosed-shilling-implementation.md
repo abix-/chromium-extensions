@@ -1,6 +1,6 @@
 # Reddit undisclosed shilling - implementation plan
 
-Status: DRAFT for review. Nothing in this plan has been executed yet. Companion to `reddit-undisclosed-shilling.md`, which is the research artifact this plan operationalizes.
+Status: Phases 1 + 2 shipped in Hush 0.13.0 (with case-insensitive title matching); Phases 3+ gated on live observation. Companion to `reddit-undisclosed-shilling.md`, which is the research artifact this plan operationalizes.
 
 ## Goal
 
@@ -105,7 +105,7 @@ In order of escalation:
 One additional entry in the same `sites.json` `remove` array:
 
 ```json
-{ "value": "shreddit-post:not([is-not-brand-safe])[post-type=\"video\"][domain=\"v.redd.it\"][icon*=\"/snoovatar/avatars/\"]:is([post-title*=\"excited about\"], [post-title*=\"reaction to\"], [post-title*=\"worth every\"], [post-title*=\"changed my life\"], [post-title*=\"i tried\"], [post-title*=\"i can't believe\"])" }
+{ "value": "shreddit-post:not([is-not-brand-safe])[post-type=\"video\"][domain=\"v.redd.it\"][icon*=\"/snoovatar/avatars/\"]:is([post-title*=\"excited about\" i], [post-title*=\"reaction to\" i], [post-title*=\"worth every\" i], [post-title*=\"changed my life\" i], [post-title*=\"i tried\" i], [post-title*=\"i can't believe\" i])" }
 ```
 
 ### Rationale

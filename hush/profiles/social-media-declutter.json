@@ -26,6 +26,21 @@
           "value": "shreddit-distinguished-post",
           "tags": ["algorithmic"],
           "comment": "Distinguished-post inserts (admin / moderator pinned promos). Opinionated - some users want these; if you do, delete this entry."
+        },
+        {
+          "value": "shreddit-post[is-not-brand-safe][post-type=\"video\"][icon*=\"/snoovatar/avatars/\"]",
+          "tags": ["site-specific", "shill"],
+          "comment": "Reddit shill Subtype A (outrage-shape video from default-snoovatar account)."
+        },
+        {
+          "value": "article[data-post-id]:has(shreddit-post[is-not-brand-safe][post-type=\"video\"][icon*=\"/snoovatar/avatars/\"])",
+          "tags": ["site-specific", "shill"],
+          "comment": "Reddit shill Subtype A wrapper removal."
+        },
+        {
+          "value": "shreddit-post:not([is-not-brand-safe])[post-type=\"video\"][domain=\"v.redd.it\"][icon*=\"/snoovatar/avatars/\"]:is([post-title*=\"excited about\" i], [post-title*=\"reaction to\" i], [post-title*=\"worth every\" i], [post-title*=\"changed my life\" i], [post-title*=\"i tried\" i], [post-title*=\"i can't believe\" i])",
+          "tags": ["site-specific", "shill"],
+          "comment": "Reddit shill Subtype B (wholesome-shape reaction-bait video from default-snoovatar account)."
         }
       ],
       "hide": [

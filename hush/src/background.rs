@@ -1655,9 +1655,20 @@ fn handle_spoof_hit(msg: &JsValue, sender: &JsValue) {
     let explicit_scope = Reflect::get(msg, &JsValue::from_str("scope"))
         .ok()
         .and_then(|v| v.as_string());
+    let detail = Reflect::get(msg, &JsValue::from_str("detail"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .filter(|s| !s.is_empty());
     let matched = tab_matched_domain(tab_id);
     let scope =
         crate::bg_logic::resolve_event_scope(explicit_scope.as_deref(), matched.as_deref());
+    let evidence = match detail {
+        Some(url) => FirewallEvidence::Block {
+            url,
+            resource_type: None,
+        },
+        None => FirewallEvidence::None {},
+    };
     push_firewall_event(
         tab_id,
         FirewallEvent {
@@ -1666,7 +1677,7 @@ fn handle_spoof_hit(msg: &JsValue, sender: &JsValue) {
             action: "spoof".to_string(),
             scope,
             match_: kind,
-            evidence: FirewallEvidence::None {},
+            evidence,
             tab_id,
         },
     );

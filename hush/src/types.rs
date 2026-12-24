@@ -641,6 +641,11 @@ pub struct JsCall {
     pub event_type: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vendors: Vec<ReplayVendor>,
+    // Ad-auction / cookie-sync fields
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frameworks: Vec<AuctionFramework>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     // Tier 5 raf-waste fields
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
@@ -663,6 +668,17 @@ pub struct ReplayVendor {
     #[serde(default)]
     pub key: String,
     pub vendor: String,
+}
+
+/// Header-bidding / ad-auction framework hit reported from the
+/// main-world global + `<script src>` poll.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AuctionFramework {
+    #[serde(default)]
+    pub key: String,
+    pub vendor: String,
+    #[serde(rename = "scriptUrl", default, skip_serializing_if = "Option::is_none")]
+    pub script_url: Option<String>,
 }
 
 /// Per-tab behavioral state that the engine inspects when computing
@@ -778,6 +794,22 @@ pub enum SignalPayload {
     ClipboardFp { method: String, stack: Vec<String> },
     #[serde(rename = "new-api-probe")]
     NewApiProbe { method: String, stack: Vec<String> },
+    #[serde(rename = "auction-global")]
+    AuctionGlobal { frameworks: Vec<AuctionFramework> },
+    #[serde(rename = "ad-bid")]
+    AdBid {
+        url: String,
+        method: String,
+        #[serde(default)]
+        detail: Option<String>,
+        stack: Vec<String>,
+    },
+    #[serde(rename = "cookie-sync")]
+    CookieSync {
+        url: String,
+        method: String,
+        stack: Vec<String>,
+    },
 }
 
 impl SignalPayload {
@@ -937,6 +969,37 @@ impl SignalPayload {
                 reporter_frame,
                 ..Default::default()
             },
+            SignalPayload::AuctionGlobal { frameworks } => JsCall {
+                kind: "auction-global".into(),
+                t,
+                frameworks,
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::AdBid {
+                url,
+                method,
+                detail,
+                stack,
+            } => JsCall {
+                kind: "ad-bid".into(),
+                t,
+                stack,
+                url: Some(url),
+                method: Some(method),
+                detail,
+                reporter_frame,
+                ..Default::default()
+            },
+            SignalPayload::CookieSync { url, method, stack } => JsCall {
+                kind: "cookie-sync".into(),
+                t,
+                stack,
+                url: Some(url),
+                method: Some(method),
+                reporter_frame,
+                ..Default::default()
+            },
         }
     }
 }
@@ -1079,6 +1142,38 @@ mod signal_payload_tests {
         assert_eq!(call.kind, "new-api-probe");
         assert_eq!(call.method.as_deref(), Some("Bluetooth.requestDevice"));
         assert_eq!(call.reporter_frame.as_deref(), Some("site.test"));
+    }
+
+    #[test]
+    fn auction_and_cookie_sync_variants() {
+        let ag = r#"{"kind":"auction-global","frameworks":[{"key":"pbjs","vendor":"Prebid.js","scriptUrl":"https://cdn.site.test/prebid.js"}]}"#;
+        let parsed_ag = roundtrip(ag);
+        assert!(matches!(parsed_ag, SignalPayload::AuctionGlobal { .. }));
+        let call_ag = parsed_ag.into_js_call("2026-04-19T12:00:00Z".into(), None);
+        assert_eq!(call_ag.kind, "auction-global");
+        assert_eq!(call_ag.frameworks.len(), 1);
+        assert_eq!(
+            call_ag.frameworks[0].script_url.as_deref(),
+            Some("https://cdn.site.test/prebid.js")
+        );
+
+        let bid = r#"{"kind":"ad-bid","url":"https://pbs.site.test/openrtb2/auction","method":"POST","detail":"openrtb-path","stack":[]}"#;
+        let parsed_bid = roundtrip(bid);
+        assert!(matches!(parsed_bid, SignalPayload::AdBid { .. }));
+        let call_bid = parsed_bid.into_js_call("2026-04-19T12:00:00Z".into(), None);
+        assert_eq!(call_bid.url.as_deref(), Some("https://pbs.site.test/openrtb2/auction"));
+        assert_eq!(call_bid.detail.as_deref(), Some("openrtb-path"));
+        assert!(serde_json::from_str::<SignalPayload>(r#"{"kind":"ad-bid","stack":[]}"#).is_err());
+
+        let sync = r#"{"kind":"cookie-sync","url":"https://sync.ad.test/usersync?gdpr=1","method":"img","stack":[]}"#;
+        let parsed_sync = roundtrip(sync);
+        assert!(matches!(parsed_sync, SignalPayload::CookieSync { .. }));
+        let call_sync = parsed_sync.into_js_call("2026-04-19T12:00:00Z".into(), None);
+        assert_eq!(call_sync.kind, "cookie-sync");
+        assert_eq!(call_sync.method.as_deref(), Some("img"));
+        assert!(
+            serde_json::from_str::<SignalPayload>(r#"{"kind":"cookie-sync","stack":[]}"#).is_err()
+        );
     }
 
     #[test]

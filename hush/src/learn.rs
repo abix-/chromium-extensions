@@ -29,6 +29,8 @@ pub enum LearnKind {
     DeviceApiProbe,
     NavigatorFp,
     RafWaste,
+    AdAuction,
+    CookieSync,
 }
 
 impl LearnKind {
@@ -54,6 +56,8 @@ impl LearnKind {
             "device-api-probe" | "deviceApiProbe" | "new-api-probe" => Self::DeviceApiProbe,
             "navigator-fp" | "navigatorFp" | "nav-fp" => Self::NavigatorFp,
             "raf-waste" | "rafWaste" => Self::RafWaste,
+            "ad-auction" | "adAuction" | "ad-bid" | "auction-global" => Self::AdAuction,
+            "cookie-sync" | "cookieSync" => Self::CookieSync,
             _ => return None,
         })
     }
@@ -83,6 +87,8 @@ impl LearnKind {
             Self::DeviceApiProbe => "device-api-probe",
             Self::NavigatorFp => "navigator-fp",
             Self::RafWaste => "raf-waste",
+            Self::AdAuction => "ad-auction",
+            Self::CookieSync => "cookie-sync",
         }
     }
 
@@ -106,6 +112,8 @@ impl LearnKind {
             Self::DeviceApiProbe => TEXT_DEVICE_API_PROBE,
             Self::NavigatorFp => TEXT_NAVIGATOR_FP,
             Self::RafWaste => TEXT_RAF_WASTE,
+            Self::AdAuction => TEXT_AD_AUCTION,
+            Self::CookieSync => TEXT_COOKIE_SYNC,
         }
     }
 }
@@ -274,6 +282,25 @@ const TEXT_RAF_WASTE: &str = concat!(
     "off-screen widget."
 );
 
+const TEXT_AD_AUCTION: &str = concat!(
+    "A header-bidding or OpenRTB ad-auction script (such as Prebid.js, ",
+    "Amazon TAM, or a self-hosted Prebid Server endpoint) is running on ",
+    "this page. Every bidder receives your IP, device signals, and page ",
+    "URL on every bid request without even winning the auction. Self-hosted ",
+    "first-party auction scripts and endpoints often slip past public ",
+    "filter lists. Blocking the auction host or path stops bid broadcasts ",
+    "before any bytes leave the browser."
+);
+
+const TEXT_COOKIE_SYNC: &str = concat!(
+    "An ad-tech cookie-sync / user-sync endpoint (usersync, cookie_sync, ",
+    "setuid, getuid, or hidden sync pixel/iframe) was called. Cookie ",
+    "matching lets ad exchanges and surveillance bidders stitch your ",
+    "pseudonymous IDs across unrelated websites even when they do not ",
+    "win an impression. Blocking the sync endpoint cuts cross-site ID ",
+    "sharing."
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +328,8 @@ mod tests {
             ("device-api-probe", LearnKind::DeviceApiProbe),
             ("navigator-fp", LearnKind::NavigatorFp),
             ("raf-waste", LearnKind::RafWaste),
+            ("ad-auction", LearnKind::AdAuction),
+            ("cookie-sync", LearnKind::CookieSync),
         ];
         for (tag, expected) in kinds {
             assert_eq!(LearnKind::from_tag(tag), Some(expected), "tag {tag}");
@@ -338,6 +367,8 @@ mod tests {
             LearnKind::DeviceApiProbe,
             LearnKind::NavigatorFp,
             LearnKind::RafWaste,
+            LearnKind::AdAuction,
+            LearnKind::CookieSync,
         ] {
             let t = kind.text();
             assert!(

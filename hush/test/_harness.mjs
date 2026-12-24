@@ -48,9 +48,15 @@ export function makeContext() {
     dataset: {},
   };
   const document = Object.create(EventTarget.prototype);
+  const mockScripts = [];
   Object.assign(document, {
     readyState: "complete",
     documentElement,
+    _mockScripts: mockScripts,
+    querySelectorAll(sel) {
+      if (sel === "script[src]") return mockScripts;
+      return [];
+    },
     dispatchEvent() {
       return true;
     },
@@ -166,13 +172,61 @@ export function makeContext() {
   // implementation was (or wasn't) invoked, independent of what the
   // hook returned.
   const originalCalled = {
+    fetch: 0,
     sendBeacon: 0,
     clipboardRead: 0,
     bluetoothRequest: 0,
     usbRequest: 0,
     hidRequest: 0,
     serialRequest: 0,
+    imgSrc: 0,
+    iframeSrc: 0,
+    setAttribute: 0,
   };
+
+  class Element {
+    constructor(tagName) {
+      this.tagName = tagName || "DIV";
+      this._attrs = {};
+    }
+    setAttribute(name, value) {
+      originalCalled.setAttribute += 1;
+      this._attrs[name] = value;
+    }
+  }
+  class HTMLImageElement extends Element {
+    constructor() {
+      super("IMG");
+      this._src = "";
+    }
+    get src() {
+      return this._src;
+    }
+    set src(val) {
+      originalCalled.imgSrc += 1;
+      this._src = val;
+    }
+  }
+  class HTMLIFrameElement extends Element {
+    constructor() {
+      super("IFRAME");
+      this._src = "";
+    }
+    get src() {
+      return this._src;
+    }
+    set src(val) {
+      originalCalled.iframeSrc += 1;
+      this._src = val;
+    }
+  }
+  class Response {
+    constructor(body, init) {
+      this.body = body;
+      this.status = (init && init.status) || 200;
+      this.ok = this.status >= 200 && this.status < 300;
+    }
+  }
 
   // ImageData stub: mainworld's canvas spoof returns `new ImageData(w, h)`
   // when hushSpoof tag is 'canvas'. Supports both ImageData(w, h) and
@@ -238,7 +292,8 @@ export function makeContext() {
   };
 
   async function fetchStub() {
-    return { ok: true };
+    originalCalled.fetch += 1;
+    return { ok: true, status: 200 };
   }
 
   // window also inherits from EventTarget.prototype so `this === window`
@@ -265,6 +320,10 @@ export function makeContext() {
     Serial,
     DOMException,
     URL,
+    Element,
+    HTMLImageElement,
+    HTMLIFrameElement,
+    Response,
     document,
     navigator,
     getComputedStyle(el) {
@@ -299,6 +358,10 @@ export function makeContext() {
     Serial,
     DOMException,
     URL,
+    Element,
+    HTMLImageElement,
+    HTMLIFrameElement,
+    Response,
     Uint8ClampedArray,
     Uint8Array,
     fetch: fetchStub,

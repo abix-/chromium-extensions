@@ -6,7 +6,9 @@
       { "value": "bluetooth", "tags": ["kill-switch"], "comment": "Bluetooth.requestDevice rejects. Remove if you use WebBluetooth." },
       { "value": "usb", "tags": ["kill-switch"], "comment": "USB.requestDevice rejects. Remove if you use WebUSB." },
       { "value": "hid", "tags": ["kill-switch"], "comment": "HID.requestDevice rejects. Remove if you use WebHID." },
-      { "value": "serial", "tags": ["kill-switch"], "comment": "Serial.requestPort rejects. Remove if you use WebSerial." }
+      { "value": "serial", "tags": ["kill-switch"], "comment": "Serial.requestPort rejects. Remove if you use WebSerial." },
+      { "value": "ad-auction", "tags": ["kill-switch", "ad-auction"], "comment": "Logs header-bidding auction scripts (Prebid/TAM/OpenWrap) and blocks OpenRTB bid requests, including self-hosted endpoints." },
+      { "value": "cookie-sync", "tags": ["kill-switch", "cookie-sync"], "comment": "Blocks ad-tech cookie-sync / user-sync fetches, pixels, and sync iframes." }
     ]
   },
   "example.com": {
@@ -27,7 +29,10 @@
     "remove": [
       { "value": "games-section-badge-controller" },
       { "value": "article[data-post-id]:has([is-post-commercial-communication])" },
-      { "value": "faceplate-partial[name^=\"RelatedCommunityRecommendations\"]" }
+      { "value": "faceplate-partial[name^=\"RelatedCommunityRecommendations\"]" },
+      { "value": "shreddit-post[is-not-brand-safe][post-type=\"video\"][icon*=\"/snoovatar/avatars/\"]", "tags": ["site-specific", "shill"], "comment": "Reddit shill Subtype A (outrage-shape video from default-snoovatar account)." },
+      { "value": "article[data-post-id]:has(shreddit-post[is-not-brand-safe][post-type=\"video\"][icon*=\"/snoovatar/avatars/\"])", "tags": ["site-specific", "shill"], "comment": "Reddit shill Subtype A wrapper removal." },
+      { "value": "shreddit-post:not([is-not-brand-safe])[post-type=\"video\"][domain=\"v.redd.it\"][icon*=\"/snoovatar/avatars/\"]:is([post-title*=\"excited about\" i], [post-title*=\"reaction to\" i], [post-title*=\"worth every\" i], [post-title*=\"changed my life\" i], [post-title*=\"i tried\" i], [post-title*=\"i can't believe\" i])", "tags": ["site-specific", "shill"], "comment": "Reddit shill Subtype B (wholesome-shape reaction-bait video from default-snoovatar account)." }
     ],
     "block": [
       { "value": "||w3-reporting.reddit.com" }

@@ -4,8 +4,8 @@ Forward-only. What's left to build, in priority order, **for a
 Brave (latest) user**. Move items up/down as you re-prioritize.
 Mark shipped items by deleting them from this file. Present-tense
 state lives in [architecture.md](architecture.md) and the feature
-snapshot in [completed.md](completed.md); rollout notes land in
-[CHANGELOG.md](../CHANGELOG.md) and [history.md](history.md).
+snapshot in [completed.md](completed.md); release notes are
+on the GitHub release, older ones in [history.md](history.md).
 
 ## Context: Hush in a Brave stack
 
@@ -66,32 +66,39 @@ Recently shipped under this framing:
   the signal specific to fingerprint density. Brave farbles
   the values but silently; this detector is the transparency
   layer over that defense.
+- **Starter profiles** (`hush/profiles/{brave-supplement,news-site-baseline,social-media-declutter}.json`)
+  and one-click "Load starter profile..." merge in Options.
+- **Always-on kill-switch spoof kinds** (`sendbeacon`,
+  `clipboard-read`, `bluetooth`, `usb`, `hid`, `serial`,
+  `ad-auction`, `cookie-sync`) shipped defaults-on in `sites.json`
+  and `profiles/brave-supplement.json`.
+- **Ad-auction & cookie-sync detection + blocking** (`0.13.0`).
+  Detects header-bidding globals (`_pbjsGlobals`, `pbjs`, `apstag`,
+  `owpbjs`, `googletag`), OpenRTB paths/JSON bodies, and cookie-sync
+  fetches/pixels/iframes; logs auction scripts and blocks bid and
+  cookie-sync requests even on self-hosted endpoints.
+- **Reddit undisclosed-shilling Phases 1 + 2** (`0.13.0`).
+  Subtype A (outrage-shape) and Subtype B (wholesome-shape
+  reaction-bait) DOM remove rules shipped in `sites.json` and
+  `profiles/social-media-declutter.json`.
 
-## Priority 1. Pure detection gaps Brave doesn't cover
+## Priority 1. Durability + active validation
 
-These are behavioral signals Brave doesn't specifically target.
-They're the cleanest fit for Hush's thesis (per-tab behavioral
-observation with evidence-first suggestions) and add value that
-no amount of Brave-tuning replicates.
+### Rip out Leptos + verify `<100ms` popup cold-open
 
-### Seeded profiles + brave-supplement.json
+Replace Leptos (`0.8`) in `src/ui_popup.rs` and `src/ui_options.rs`
+with direct DOM rendering. Cuts the 1.6 MB WASM bundle, eliminates
+slow release/clippy builds and the `proc-macro-error2`
+future-incompat warning, and directly serves the `<100ms` popup
+cold-open budget. Verify cold-open in DevTools Performance afterward.
 
-Import/export profile merge is shipped. Missing is curated
-starter content.
+### Reddit shill Phase 3+ (gated on Phase 1 + 2 live validation)
 
-Author three seed profiles:
-
-- **brave-supplement.json**. The Hush-specific bits a Brave
-  user benefits from: site-specific Remove/Hide rules,
-  first-party telemetry subdomain blocks, Neuter rules for
-  bundled session-replay libraries. Tight and focused; pairs
-  cleanly with Brave Shields.
-- **news-site-baseline.json**. First-party telemetry beacon
-  blocks, social-widget iframe removes, newsletter / cookie-
-  banner overlay kills.
-- **social-media-declutter.json**. Reddit promoted-post
-  removes, algorithmic community recommendation removes,
-  Twitter/X trending hide rules.
+Observe Subtype A and B rules in live Reddit scrolling (see
+[reddit-undisclosed-shilling-implementation.md](reddit-undisclosed-shilling-implementation.md)).
+If false-positive rates warrant tighter matching, build Phase 3
+(author-regex synthetic attribute prepass) or Phase 4 (uBO
+procedural selectors).
 
 ## Priority 2. Polish + specialized detection
 
@@ -136,16 +143,6 @@ rules keep metadata; new rules append). Expand:
   imported" / "merge tags".
 - Per-scope conflict: offer "merge into existing" / "rename
   profile scope".
-
-### compute_suggestions Criterion bench
-
-Run before/after Criterion bench for the recent detector
-additions. Expected no regression. Needs local run outside k3s.
-
-### Popup cold-open perf verification
-
-Stage 4 performance budget is cold popup open < 100 ms. Verify
-in DevTools Performance. If over budget, prioritize the slow path.
 
 ## Priority 3. Edge cases + drift cleanup
 

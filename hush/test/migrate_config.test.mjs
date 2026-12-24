@@ -204,25 +204,21 @@ test("skips non-object site entries without crashing", async () => {
 
 test("each migration step writes its payload + version atomically", async () => {
   // Per-step atomicity. The migrator chains v1->v2 (rule-entry
-  // reshape) and v2->v3 (version-bump anchor). Each step writes
-  // its transformed data AND the new version stamp in a single
-  // set() call, so a crash between steps leaves the
-  // last-completed version correctly paired with its data.
-  // v0 -> v3 takes 2 set() calls (one per step).
+  // reshape), v2->v3 (version-bump anchor), v3->v4 (ad-auction +
+  // cookie-sync kill-switch seed), and v4->v5 (Reddit shill Phases
+  // 1 + 2 seed). v0 -> v5 takes 4 set() calls.
   const storage = makeStorage({
     config: { "example.com": { block: ["||x"] } },
   });
   await migrateConfigSchema(storage);
   assert.strictEqual(
     storage._setCount(),
-    2,
-    "two set() calls for v0 -> v3 (v1->v2 reshape, v2->v3 bump)"
+    4,
+    "four set() calls for v0 -> v5 (v1->v2, v2->v3, v3->v4, v4->v5)"
   );
 });
 
-test("fresh v2 install only runs the v2 -> v3 step (one set)", async () => {
-  // Installs that are already at v2 (bare schema stamp) only
-  // need the version-bump step to reach v3.
+test("fresh v2 install runs v2 -> v3 -> v4 -> v5 (three sets)", async () => {
   const storage = makeStorage({
     configSchemaVersion: 2,
     config: { "example.com": { block: [{ value: "||x" }] } },
@@ -230,8 +226,8 @@ test("fresh v2 install only runs the v2 -> v3 step (one set)", async () => {
   await migrateConfigSchema(storage);
   assert.strictEqual(
     storage._setCount(),
-    1,
-    "one set() call for v2 -> v3 bump"
+    3,
+    "three set() calls for v2 -> v5 (v2->v3, v3->v4, v4->v5)"
   );
   assert.strictEqual(
     storage._store.get("configSchemaVersion"),
@@ -295,13 +291,13 @@ test("converts null / undefined / number rule entries to stringified fallback", 
 });
 
 test("reports fromVersion and toVersion for observability", async () => {
-  // v0 -> v3 chain: both legs report in the summary.
+  // v0 -> v4 chain: all legs report in the summary.
   const storage = makeStorage({
     config: { "example.com": { block: [{ value: "||x" }] } },
   });
   const r1 = await migrateConfigSchema(storage);
   assert.strictEqual(r1.fromVersion, 0);
-  assert.strictEqual(r1.toVersion, 3);
+  assert.strictEqual(r1.toVersion, CURRENT_SCHEMA_VERSION);
 
   // Already current: fromVersion == toVersion == CURRENT.
   const storage2 = makeStorage({
@@ -313,11 +309,11 @@ test("reports fromVersion and toVersion for observability", async () => {
   assert.strictEqual(r2.toVersion, CURRENT_SCHEMA_VERSION);
 });
 
-test("mid-chain crash after v1->v2 still advances version, v2->v3 completes next wake", async () => {
+test("mid-chain crash after v1->v2 still advances version, v2->v4 completes next wake", async () => {
   // Simulate a crash between the v1->v2 set and the v2->v3 set.
   // crashOnNthSet: 2 aborts the SECOND set call (the v2->v3 bump)
   // after v1->v2 has already stamped version 2. Next wake picks
-  // up at v2 and runs only the v2->v3 step.
+  // up at v2 and runs v2->v3->v4.
   const storage = makeStorage(
     { config: { "example.com": { block: ["||x"] } } },
     { crashOnNthSet: 2 }
@@ -336,13 +332,120 @@ test("mid-chain crash after v1->v2 still advances version, v2->v3 completes next
     "v1->v2 reshape preserved"
   );
 
-  // Next wake: picks up from v2, runs only v2->v3.
+  // Next wake: picks up from v2, runs v2->v3->v4.
   const r2 = await migrateConfigSchema(storage);
   assert.strictEqual(r2.fromVersion, 2);
-  assert.strictEqual(r2.toVersion, 3);
+  assert.strictEqual(r2.toVersion, CURRENT_SCHEMA_VERSION);
   assert.strictEqual(r2.converted, 0, "v1->v2 already ran last wake");
   assert.strictEqual(
     storage._store.get("configSchemaVersion"),
     CURRENT_SCHEMA_VERSION
   );
+});
+
+test("v3 -> v4 -> v5 appends ad-auction/cookie-sync and Reddit shill rules atomically", async () => {
+  const storage = makeStorage({
+    configSchemaVersion: 3,
+    config: {
+      __global__: {
+        spoof: [{ value: "sendbeacon", tags: ["kill-switch"] }],
+        neuter: [{ value: "||hotjar.com" }],
+      },
+      "reddit.com": {
+        block: [{ value: "||w3-reporting.reddit.com" }],
+      },
+    },
+  });
+
+  const res = await migrateConfigSchema(storage);
+  assert.strictEqual(res.fromVersion, 3);
+  assert.strictEqual(res.toVersion, CURRENT_SCHEMA_VERSION);
+  assert.strictEqual(storage._setCount(), 2, "two atomic sets for v3 -> v4 -> v5");
+
+  const cfg = storage._store.get("config");
+  const spoofValues = cfg.__global__.spoof.map((e) => e.value);
+  assert.deepStrictEqual(spoofValues, ["sendbeacon", "ad-auction", "cookie-sync"]);
+  assert.deepStrictEqual(cfg.__global__.neuter, [{ value: "||hotjar.com" }]);
+  assert.deepStrictEqual(cfg["reddit.com"].block, [
+    { value: "||w3-reporting.reddit.com" },
+  ]);
+  assert.strictEqual(cfg["reddit.com"].remove.length, 3);
+});
+
+test("v3 -> v4 does not duplicate existing ad-auction or cookie-sync entries", async () => {
+  const storage = makeStorage({
+    configSchemaVersion: 3,
+    config: {
+      __global__: {
+        spoof: [
+          { value: "ad-auction", disabled: true, comment: "user parked it" },
+        ],
+      },
+    },
+  });
+
+  await migrateConfigSchema(storage);
+  const spoof = storage._store.get("config").__global__.spoof;
+  assert.strictEqual(spoof.length, 2);
+  assert.deepStrictEqual(spoof[0], {
+    value: "ad-auction",
+    disabled: true,
+    comment: "user parked it",
+  });
+  assert.strictEqual(spoof[1].value, "cookie-sync");
+});
+
+test("v3 -> v4 creates __global__.spoof when existing config lacks __global__", async () => {
+  const storage = makeStorage({
+    configSchemaVersion: 3,
+    config: {
+      "example.com": { block: [{ value: "||ads.example.com" }] },
+    },
+  });
+
+  await migrateConfigSchema(storage);
+  const cfg = storage._store.get("config");
+  assert.deepStrictEqual(
+    cfg.__global__.spoof.map((e) => e.value),
+    ["ad-auction", "cookie-sync"]
+  );
+  assert.deepStrictEqual(cfg["example.com"].block, [
+    { value: "||ads.example.com" },
+  ]);
+});
+
+test("v4 -> v5 appends Reddit shill rules without duplicating existing entries", async () => {
+  const subtypeA =
+    'shreddit-post[is-not-brand-safe][post-type="video"][icon*="/snoovatar/avatars/"]';
+  const storage = makeStorage({
+    configSchemaVersion: 4,
+    config: {
+      "reddit.com": {
+        remove: [
+          { value: "games-section-badge-controller" },
+          { value: subtypeA, disabled: true, comment: "user paused Subtype A" },
+        ],
+      },
+    },
+  });
+
+  const res = await migrateConfigSchema(storage);
+  assert.strictEqual(res.fromVersion, 4);
+  assert.strictEqual(res.toVersion, 5);
+  assert.strictEqual(storage._setCount(), 1, "single atomic set for v4 -> v5");
+
+  const remove = storage._store.get("config")["reddit.com"].remove;
+  assert.strictEqual(remove.length, 4, "existing + 1 kept + 2 new shill rules");
+  assert.deepStrictEqual(remove[1], {
+    value: subtypeA,
+    disabled: true,
+    comment: "user paused Subtype A",
+  });
+});
+
+test("v4 -> v5 on empty storage only stamps version so sites.json seeding still runs", async () => {
+  const storage = makeStorage({ configSchemaVersion: 4 });
+  await migrateConfigSchema(storage);
+  assert.strictEqual(storage._store.get("configSchemaVersion"), 5);
+  assert.strictEqual(storage._store.has("config"), false);
 });

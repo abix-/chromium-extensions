@@ -1,0 +1,17 @@
+[36m
+[1mextension/background.ts[22m → [1mbuild/extension/background_bundle.js[22m...[39m
+[32mcreated [1mbuild/extension/background_bundle.js[22m in [1m1s[22m[39m
+[36m
+[1mextension/browser_action.ts[22m → [1mbuild/extension/browser_action_bundle.js[22m...[39m
+[32mcreated [1mbuild/extension/browser_action_bundle.js[22m in [1m1.5s[22m[39m
+[36m
+[1mextension/content.ts[22m → [1mbuild/extension/content_bundle.js[22m...[39m
+[32mcreated [1mbuild/extension/content_bundle.js[22m in [1m1.3s[22m[39m
+[36m
+[1mextension/options.ts[22m → [1mbuild/extension/options_bundle.js[22m...[39m
+[32mcreated [1mbuild/extension/options_bundle.js[22m in [1m660ms[22m[39m
+npm notice
+npm notice New major version of npm available! 11.20.0 -> 12.2.3
+npm notice Changelog: https://github.com/npm/cli/releases/tag/v12.2.3
+npm notice To update run: npm install -g npm@12.2.3
+npm notice

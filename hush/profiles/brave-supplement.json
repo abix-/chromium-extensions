@@ -36,6 +36,16 @@
           "value": "serial",
           "tags": ["kill-switch"],
           "comment": "Serial.requestPort rejects. Delete this line if you use WebSerial for hardware (Arduino IDE web, etc)."
+        },
+        {
+          "value": "ad-auction",
+          "tags": ["kill-switch", "ad-auction"],
+          "comment": "Logs header-bidding auction scripts (Prebid.js, Amazon TAM, OpenWrap, including self-hosted copies Shields misses), neutralizes pbjs.requestBids, and blocks OpenRTB bid requests."
+        },
+        {
+          "value": "cookie-sync",
+          "tags": ["kill-switch", "cookie-sync"],
+          "comment": "Blocks ad-tech cookie-sync / user-sync requests across fetch, XHR, sendBeacon, 1x1 sync pixels, and hidden sync iframes."
         }
       ],
       "neuter": [

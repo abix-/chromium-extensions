@@ -86,6 +86,8 @@ pub(crate) struct PollingDetector;
 pub(crate) struct HiddenIframeDetector;
 pub(crate) struct JsCallsDetector;
 pub(crate) struct StickyOverlayDetector;
+pub(crate) struct AdAuctionDetector;
+pub(crate) struct CookieSyncDetector;
 
 impl Detector for BeaconDetector {
     fn detect(&self, ctx: &DetectCtx, state: &BehaviorState, _: &Allowlist) -> Vec<Suggestion> {
@@ -122,6 +124,16 @@ impl Detector for StickyOverlayDetector {
         detect_sticky_overlays(ctx, &state.latest_stickies)
     }
 }
+impl Detector for AdAuctionDetector {
+    fn detect(&self, ctx: &DetectCtx, state: &BehaviorState, _: &Allowlist) -> Vec<Suggestion> {
+        detect_ad_auctions(ctx, &state.seen_resources, &state.js_calls)
+    }
+}
+impl Detector for CookieSyncDetector {
+    fn detect(&self, ctx: &DetectCtx, state: &BehaviorState, _: &Allowlist) -> Vec<Suggestion> {
+        detect_cookie_syncs(ctx, &state.seen_resources, &state.js_calls)
+    }
+}
 
 /// Ordered list of detectors run by [`crate::compute::compute_suggestions`].
 /// Order here does not affect correctness - suggestions are
@@ -135,6 +147,8 @@ pub(crate) static DETECTORS: &[&(dyn Detector + Sync)] = &[
     &HiddenIframeDetector,
     &JsCallsDetector,
     &StickyOverlayDetector,
+    &AdAuctionDetector,
+    &CookieSyncDetector,
 ];
 
 use crate::allowlist::is_legit_hidden_iframe;
@@ -1352,6 +1366,281 @@ pub(crate) fn detect_from_js_calls(ctx: &DetectCtx, js_calls: &[JsCall]) -> Vec<
     out
 }
 
+// ============================================================================
+// Ad-auction and cookie-sync detectors (header bidding / OpenRTB / userSync)
+// ============================================================================
+
+const AD_AUCTION_URL_MARKERS: &[(&str, &str)] = &[
+    ("/openrtb2/auction", "OpenRTB bid endpoint"),
+    ("/openrtb2/amp", "OpenRTB AMP bid endpoint"),
+    ("/openrtb2", "OpenRTB bid endpoint"),
+    ("/openrtb", "OpenRTB bid endpoint"),
+    ("/hb_pbs", "Prebid Server bid endpoint"),
+    ("/pbs/openrtb", "Prebid Server bid endpoint"),
+    ("/ut/v3/prebid", "Prebid bid endpoint"),
+    ("/e/dtb/bid", "Amazon TAM bid endpoint"),
+    ("/cygnus", "header-bidding endpoint"),
+    ("/gampad/ads", "GPT ad-auction endpoint"),
+    ("/aax2/ap/px", "Amazon TAM endpoint"),
+    ("/hb/bid", "header-bidding endpoint"),
+    ("/adserver/bid", "ad-auction bid endpoint"),
+    ("/prebid", "Prebid auction script"),
+    ("prebid.js", "Prebid auction script"),
+    ("prebid.min.js", "Prebid auction script"),
+    ("apstag.js", "Amazon TAM script"),
+    ("openwrap", "PubMatic OpenWrap script"),
+    ("htlbid", "HTL Bid auction script"),
+];
+
+const COOKIE_SYNC_PATH_MARKERS: &[&str] = &[
+    "/cookie_sync",
+    "/usersync",
+    "/user_sync",
+    "/usync",
+    "/csync",
+    "/sync.php",
+    "/setuid",
+    "/getuid",
+    "/load-cookie",
+    "/pixel/sync",
+    "/cm?",
+    "/ecm?",
+];
+
+const COOKIE_SYNC_QUERY_HINTS: &[&str] = &[
+    "gdpr",
+    "us_privacy",
+    "uid=",
+    "partner=",
+    "redir=",
+    "callback=",
+    "bidder=",
+];
+
+/// Classify a resource URL as an ad-auction script or bid endpoint.
+pub(crate) fn classify_ad_auction_url(url: &str) -> Option<&'static str> {
+    if url.is_empty() {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    for &(marker, label) in AD_AUCTION_URL_MARKERS {
+        if lower.contains(marker) {
+            return Some(label);
+        }
+    }
+    None
+}
+
+/// Classify a URL as an ad-tech cookie-sync / user-sync request.
+pub(crate) fn is_cookie_sync_url(url: &str) -> bool {
+    if url.len() < 12 {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return false;
+    }
+    if !lower.contains("sync")
+        && !lower.contains("uid")
+        && !lower.contains("cookie")
+        && !lower.contains("/cm?")
+        && !lower.contains("/ecm?")
+    {
+        return false;
+    }
+    for &marker in COOKIE_SYNC_PATH_MARKERS {
+        if lower.contains(marker) {
+            return true;
+        }
+    }
+    if lower.contains("/sync")
+        && let Some(q_idx) = lower.find('?')
+    {
+        let qs = &lower[q_idx + 1..];
+        if COOKIE_SYNC_QUERY_HINTS.iter().any(|h| qs.contains(h)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Build a surgical DNR block pattern for a URL:
+/// - Third-party or subdomain host (`host != tab_hostname`): `||{host}`
+/// - Same-host self-hosted endpoint (`host == tab_hostname`): `||{host}{path}`
+///   so blocking a self-hosted `/openrtb2/auction` or `/assets/prebid.js`
+///   never blocks the rest of the site.
+fn surgical_block_pattern(raw_url: &str, tab_hostname: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    if host != tab_hostname {
+        return Some(block_value(host));
+    }
+    let path = parsed.path();
+    if path.is_empty() || path == "/" {
+        return None;
+    }
+    Some(format!("||{host}{path}"))
+}
+
+/// Detector 14: header-bidding / OpenRTB ad-auction scripts and bid endpoints.
+pub(crate) fn detect_ad_auctions(
+    ctx: &DetectCtx,
+    resources: &[Resource],
+    js_calls: &[JsCall],
+) -> Vec<Suggestion> {
+    struct AuctionHit {
+        count: u32,
+        labels: std::collections::BTreeSet<String>,
+        evidence: Vec<String>,
+    }
+
+    let mut by_pattern: FastMap<String, AuctionHit> = agg_map();
+
+    let mut record = |pattern: String, label: &str, ev: String| {
+        let entry = by_pattern.entry(pattern).or_insert_with(|| AuctionHit {
+            count: 0,
+            labels: Default::default(),
+            evidence: Vec::new(),
+        });
+        entry.count += 1;
+        entry.labels.insert(label.to_string());
+        if entry.evidence.len() < 5 && !entry.evidence.contains(&ev) {
+            entry.evidence.push(ev);
+        }
+    };
+
+    for r in resources {
+        if let Some(label) = classify_ad_auction_url(&r.url)
+            && let Some(pat) = surgical_block_pattern(&r.url, ctx.hostname)
+        {
+            record(pat, label, r.url.clone());
+        }
+    }
+
+    for c in js_calls {
+        match c.kind.as_str() {
+            "ad-bid" => {
+                if let Some(url) = c.url.as_deref()
+                    && let Some(pat) = surgical_block_pattern(url, ctx.hostname)
+                {
+                    let label = c.detail.as_deref().unwrap_or("OpenRTB bid request");
+                    record(pat, label, url.to_string());
+                }
+            }
+            "auction-global" => {
+                for fw in &c.frameworks {
+                    if let Some(s_url) = fw.script_url.as_deref()
+                        && let Some(pat) = surgical_block_pattern(s_url, ctx.hostname)
+                    {
+                        let label = format!("{} auction script", fw.vendor);
+                        record(pat, &label, format!("{} ({})", s_url, fw.vendor));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(by_pattern.len());
+    for (pattern, info) in by_pattern {
+        let label_list: Vec<&str> = info.labels.iter().map(String::as_str).collect();
+        if let Some(s) = ctx.try_finish(BuildSuggestionInput {
+            key: format!("{}::ad-auction", block_key(&pattern)),
+            layer: SuggestionLayer::Block,
+            value: pattern,
+            reason: format!(
+                "ad-auction activity: {} ({} hit{})",
+                label_list.join(", "),
+                info.count,
+                plural(info.count as usize)
+            ),
+            confidence: 95,
+            count: info.count,
+            evidence: info.evidence,
+            from_frame: None,
+            learn: LearnKind::AdAuction.text().to_string(),
+            kind: LearnKind::AdAuction.tag().to_string(),
+            ..ctx.ctx_fields()
+        }) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Detector 15: ad-tech cookie-sync / user-sync requests.
+pub(crate) fn detect_cookie_syncs(
+    ctx: &DetectCtx,
+    resources: &[Resource],
+    js_calls: &[JsCall],
+) -> Vec<Suggestion> {
+    struct SyncHit {
+        count: u32,
+        evidence: Vec<String>,
+    }
+
+    let mut by_pattern: FastMap<String, SyncHit> = agg_map();
+
+    let mut record = |pattern: String, ev: String| {
+        let entry = by_pattern.entry(pattern).or_insert_with(|| SyncHit {
+            count: 0,
+            evidence: Vec::new(),
+        });
+        entry.count += 1;
+        if entry.evidence.len() < 5 && !entry.evidence.contains(&ev) {
+            entry.evidence.push(ev);
+        }
+    };
+
+    for r in resources {
+        if is_cookie_sync_url(&r.url)
+            && let Some(pat) = surgical_block_pattern(&r.url, ctx.hostname)
+        {
+            record(pat, r.url.clone());
+        }
+    }
+
+    for c in js_calls {
+        if c.kind == "cookie-sync"
+            && let Some(url) = c.url.as_deref()
+            && let Some(pat) = surgical_block_pattern(url, ctx.hostname)
+        {
+            let ev = match c.method.as_deref() {
+                Some(m) if !m.is_empty() => format!("{url} ({m})"),
+                _ => url.to_string(),
+            };
+            record(pat, ev);
+        }
+    }
+
+    let mut out = Vec::with_capacity(by_pattern.len());
+    for (pattern, info) in by_pattern {
+        if let Some(s) = ctx.try_finish(BuildSuggestionInput {
+            key: format!("{}::cookie-sync", block_key(&pattern)),
+            layer: SuggestionLayer::Block,
+            value: pattern,
+            reason: format!(
+                "ad-tech cookie sync ({} sync request{})",
+                info.count,
+                plural(info.count as usize)
+            ),
+            confidence: 90,
+            count: info.count,
+            evidence: info.evidence,
+            from_frame: None,
+            learn: LearnKind::CookieSync.text().to_string(),
+            kind: LearnKind::CookieSync.tag().to_string(),
+            ..ctx.ctx_fields()
+        }) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2080,5 +2369,91 @@ mod tests {
             out_full.is_empty(),
             "all probed device APIs killed -> suggestion should be suppressed"
         );
+    }
+
+    #[test]
+    fn ad_auction_detects_prebid_openrtb_bid_request_from_js_calls() {
+        let calls = vec![JsCall {
+            kind: "ad-bid".into(),
+            t: "2026-04-19T12:00:00.000Z".into(),
+            url: Some("https://pbs.exchange.test/openrtb2/auction".into()),
+            method: Some("POST".into()),
+            detail: Some("openrtb-path".into()),
+            stack: vec!["at bid (https://cdn.site.test/prebid.js:1:1)".into()],
+            ..Default::default()
+        }];
+        let out = detect_ad_auctions(&ctx("site.test"), &[], &calls);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].layer, SuggestionLayer::Block);
+        assert_eq!(out[0].value, "||pbs.exchange.test");
+        assert_eq!(out[0].kind, "ad-auction");
+        assert_eq!(out[0].confidence, 95);
+    }
+
+    #[test]
+    fn ad_auction_detects_self_hosted_same_origin_prebid_path_surgically() {
+        let res = vec![resource(
+            "https://site.test/assets/prebid.min.js?v=9",
+            "site.test",
+            "script",
+            95_000,
+        )];
+        let out = detect_ad_auctions(&ctx("site.test"), &res, &[]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].value, "||site.test/assets/prebid.min.js",
+            "same-origin auction script must use surgical path pattern, never whole-site block"
+        );
+    }
+
+    #[test]
+    fn ad_auction_detects_auction_global_with_script_url() {
+        use crate::types::AuctionFramework;
+        let calls = vec![JsCall {
+            kind: "auction-global".into(),
+            t: "2026-04-19T12:00:00.000Z".into(),
+            frameworks: vec![AuctionFramework {
+                key: "pbjs".into(),
+                vendor: "Prebid.js".into(),
+                script_url: Some("https://ads.site.test/pbjs.bundle.js".into()),
+            }],
+            ..Default::default()
+        }];
+        let out = detect_ad_auctions(&ctx("site.test"), &[], &calls);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].value, "||ads.site.test");
+        assert!(out[0].reason.contains("Prebid.js"));
+    }
+
+    #[test]
+    fn cookie_sync_detects_usersync_from_js_calls_and_resources() {
+        let res = vec![resource(
+            "https://match.dsp.test/usersync?gdpr=1&uid=abc",
+            "match.dsp.test",
+            "img",
+            43,
+        )];
+        let calls = vec![JsCall {
+            kind: "cookie-sync".into(),
+            t: "2026-04-19T12:00:00.000Z".into(),
+            url: Some("https://sync.ssp.test/cookie_sync".into()),
+            method: Some("POST".into()),
+            ..Default::default()
+        }];
+        let out = detect_cookie_syncs(&ctx("site.test"), &res, &calls);
+        assert_eq!(out.len(), 2);
+        let vals: Vec<&str> = out.iter().map(|s| s.value.as_str()).collect();
+        assert!(vals.contains(&"||match.dsp.test"));
+        assert!(vals.contains(&"||sync.ssp.test"));
+    }
+
+    #[test]
+    fn cookie_sync_ignores_normal_images_and_pages() {
+        let res = vec![
+            resource("https://cdn.site.test/hero.png", "cdn.site.test", "img", 12_000),
+            resource("https://api.site.test/sync/settings", "api.site.test", "fetch", 500),
+        ];
+        let out = detect_cookie_syncs(&ctx("site.test"), &res, &[]);
+        assert!(out.is_empty(), "normal images and non-ad sync APIs must not fire");
     }
 }

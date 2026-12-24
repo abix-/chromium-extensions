@@ -33,14 +33,13 @@ Chrome / Brave / Edge (MV3) browser extensions by abix.
 
 ## Cross-cutting priorities
 
-- **[docs/todo.md](docs/todo.md)**. P0 / P1 / P2 / P3 priorities
-  across all three extensions. Start here if you don't know
-  what to work on next.
+- **[hush/docs/roadmap.md](hush/docs/roadmap.md)**. Forward-only
+  priorities for Hush (live per-project todos are tracked in
+  `onelog`).
 - **[docs/review-2026-04.md](docs/review-2026-04.md)**. Kovarex-
   style review against the 10/10 bar ("runs 10 years, daily use
   by 100 people, never needs a code update"). Cites file:line
-  for every claim. Current grade: 6.5/10, with a map of what
-  closes the gap.
+  for every claim.
 
 ## Repo layout
 
@@ -48,7 +47,7 @@ Each extension is a self-contained directory at the repo root:
 
 - Its own `manifest.json`, `package.json`, and (for Rust-backed
   extensions) `Cargo.toml` + `src/`.
-- Its own `docs/`, `README.md`, `CHANGELOG.md`.
+- Its own `docs/` and `README.md`.
 - Versioned independently.
 
 No Cargo workspace today. The first extension to share Rust code

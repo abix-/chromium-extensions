@@ -230,13 +230,17 @@
     const d = ev && ev.detail;
     if (!d || typeof d !== "object") return;
     const kind = String(d.kind || "");
+    const payload = {
+      type: "hush:spoof-hit",
+      t: String(d.t || new Date().toISOString()),
+      kind,
+      scope: scopeForRule("spoof", kind)
+    };
+    if (d.detail != null && String(d.detail).length > 0) {
+      payload.detail = String(d.detail);
+    }
     try {
-      const p = chrome.runtime.sendMessage({
-        type: "hush:spoof-hit",
-        t: String(d.t || new Date().toISOString()),
-        kind,
-        scope: scopeForRule("spoof", kind)
-      });
+      const p = chrome.runtime.sendMessage(payload);
       if (p && typeof p.catch === "function") p.catch(() => {});
     } catch (e) { /* extension context gone */ }
   });
@@ -311,6 +315,8 @@
     if ("text" in d) entry.text = String(d.text || "");
     if ("eventType" in d) entry.eventType = String(d.eventType || "");
     if (Array.isArray(d.vendors)) entry.vendors = d.vendors.slice(0, 20);
+    if (Array.isArray(d.frameworks)) entry.frameworks = d.frameworks.slice(0, 20);
+    if ("detail" in d && d.detail != null) entry.detail = String(d.detail);
     // Tier 5 canvas-draw fields
     if ("op" in d) entry.op = String(d.op || "");
     if ("visible" in d) entry.visible = !!d.visible;

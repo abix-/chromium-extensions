@@ -14,16 +14,26 @@
   const q = (window.__hush_stub_q__ = []);
 
   // Emitted-spoof-kinds dedup. Per-page: mainworld.js runs fresh on
-  // every navigation, so the set resets naturally. One FirewallEvent
-  // per (kind, page) keeps a busy fingerprinter from flooding the log
-  //. The popup cares that spoof FIRED, not that it fired 40x/second.
+  // every navigation, so the set resets naturally. Fingerprint / API
+  // kill-switches emit one FirewallEvent per (kind, page). For
+  // `ad-auction` and `cookie-sync` with a URL/script detail, dedup
+  // per (kind, detail) up to a per-page cap so the Firewall Log shows
+  // the auction script AND each distinct blocked bid / sync URL.
   const hushSpoofEmitted = new Set();
-  function emitSpoofHit(kind) {
-    if (hushSpoofEmitted.has(kind)) return;
-    hushSpoofEmitted.add(kind);
+  const MAX_DETAIL_SPOOF_HITS = 40;
+  function emitSpoofHit(kind, detail) {
+    const k = String(kind);
+    const hasDetail = detail != null && String(detail).length > 0;
+    const perDetail = hasDetail && (k === "ad-auction" || k === "cookie-sync");
+    const dedupKey = perDetail ? k + "::" + String(detail) : k;
+    if (hushSpoofEmitted.has(dedupKey)) return;
+    if (perDetail && hushSpoofEmitted.size >= MAX_DETAIL_SPOOF_HITS) return;
+    hushSpoofEmitted.add(dedupKey);
     try {
+      const payload = { kind: k, t: new Date().toISOString() };
+      if (hasDetail) payload.detail = String(detail);
       document.dispatchEvent(new CustomEvent("__hush_spoof_hit__", {
-        detail: { kind: String(kind), t: new Date().toISOString() }
+        detail: payload
       }));
     } catch (e) { /* ignore. Detached document */ }
   }
@@ -168,13 +178,114 @@
     return null;
   }
 
-  // Test-reachable surface for the cross-language stack-origin
-  // contract test (see hush/test/stack_origin.test.mjs) and the
-  // host-pattern match tests (see hush/test/host_pattern.test.mjs).
-  // Same exposure pattern as `window.__hush_stub_q__` below. Page
-  // JS can read it but can't do anything destructive - all are
-  // pure functions of their arguments.
-  try { window.__hush_mainworld__ = { stackOriginHost, runStackSelfTest }; } catch (e) {}
+  // Structural classifiers for header-bidding / OpenRTB ad-auction
+  // bid requests and ad-tech cookie-sync endpoints. Pure functions
+  // exposed on `__hush_mainworld__` for direct unit testing.
+  const AD_BID_PATH_MARKERS = [
+    ["/openrtb2/auction", "openrtb-path"],
+    ["/openrtb2/amp", "openrtb-path"],
+    ["/openrtb2", "openrtb-path"],
+    ["/openrtb", "openrtb-path"],
+    ["/hb_pbs", "prebid-endpoint"],
+    ["/pbs/openrtb", "prebid-endpoint"],
+    ["/ut/v3/prebid", "prebid-endpoint"],
+    ["/e/dtb/bid", "tam-bid"],
+    ["/cygnus", "prebid-endpoint"],
+    ["/gampad/ads", "gpt-ad-call"],
+    ["/aax2/ap/px", "tam-bid"],
+    ["/hb/bid", "prebid-endpoint"],
+    ["/adserver/bid", "prebid-endpoint"]
+  ];
+
+  function classifyAdBid(url, bodyPreview) {
+    if (typeof url === "string" && url.length > 0) {
+      const lower = url.toLowerCase();
+      for (let i = 0; i < AD_BID_PATH_MARKERS.length; i++) {
+        if (lower.indexOf(AD_BID_PATH_MARKERS[i][0]) >= 0) {
+          return AD_BID_PATH_MARKERS[i][1];
+        }
+      }
+    }
+    if (typeof bodyPreview === "string" && bodyPreview.length >= 16) {
+      const hasImp = bodyPreview.indexOf('"imp":[') >= 0
+        || bodyPreview.indexOf('"imp": [') >= 0;
+      if (hasImp && (
+        bodyPreview.indexOf('"tmax"') >= 0
+        || bodyPreview.indexOf('"regs"') >= 0
+        || bodyPreview.indexOf('"banner"') >= 0
+        || bodyPreview.indexOf('"prebid"') >= 0
+        || bodyPreview.indexOf('"bidder"') >= 0
+        || bodyPreview.indexOf('"cur"') >= 0
+      )) {
+        return "openrtb-body";
+      }
+      if (bodyPreview.indexOf('"tags":[') >= 0
+          && bodyPreview.indexOf('"ad_units"') >= 0) {
+        return "prebid-body";
+      }
+    }
+    return "";
+  }
+
+  const COOKIE_SYNC_PATHS = [
+    "/cookie_sync",
+    "/usersync",
+    "/user_sync",
+    "/usync",
+    "/csync",
+    "/sync.php",
+    "/setuid",
+    "/getuid",
+    "/load-cookie",
+    "/pixel/sync",
+    "/cm?",
+    "/ecm?"
+  ];
+  const COOKIE_SYNC_QUERY_HINTS = [
+    "gdpr", "us_privacy", "uid=", "partner=", "redir=", "callback=", "bidder="
+  ];
+
+  function isCookieSyncUrl(url) {
+    if (typeof url !== "string" || url.length < 12) return false;
+    const lower = url.toLowerCase();
+    if (lower.indexOf("http://") !== 0 && lower.indexOf("https://") !== 0) {
+      return false;
+    }
+    // Fast-path bailout so normal images/scripts pay minimal cost.
+    if (
+      lower.indexOf("sync") < 0
+      && lower.indexOf("uid") < 0
+      && lower.indexOf("cookie") < 0
+      && lower.indexOf("/cm?") < 0
+      && lower.indexOf("/ecm?") < 0
+    ) {
+      return false;
+    }
+    for (let i = 0; i < COOKIE_SYNC_PATHS.length; i++) {
+      if (lower.indexOf(COOKIE_SYNC_PATHS[i]) >= 0) return true;
+    }
+    if (lower.indexOf("/sync") >= 0) {
+      const qIdx = lower.indexOf("?");
+      if (qIdx >= 0) {
+        const qs = lower.slice(qIdx + 1);
+        for (let i = 0; i < COOKIE_SYNC_QUERY_HINTS.length; i++) {
+          if (qs.indexOf(COOKIE_SYNC_QUERY_HINTS[i]) >= 0) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Test-reachable surface for unit tests. Pure functions of their
+  // arguments; page JS can read them but cannot mutate Hush state.
+  try {
+    window.__hush_mainworld__ = {
+      stackOriginHost,
+      runStackSelfTest,
+      classifyAdBid,
+      isCookieSyncUrl
+    };
+  } catch (e) {}
 
   try {
     const liveStack = (function __hushStackProbe() {
@@ -331,14 +442,34 @@
     const _fetch = window.fetch;
     window.fetch = function hushFetch(input, init) {
       const stack = cap();
+      const reqUrl = urlOf(input);
+      const reqMethod = (init && init.method) || (input && input.method) || "GET";
+      const bodyPrev = previewBody(init && init.body);
       try {
         emit({
           kind: "fetch",
-          url: urlOf(input),
-          method: (init && init.method) || (input && input.method) || "GET",
-          bodyPreview: previewBody(init && init.body),
+          url: reqUrl,
+          method: reqMethod,
+          bodyPreview: bodyPrev,
           stack
         });
+      } catch (e) {}
+      // Ad-auction / cookie-sync detection + kill-switch enforcement.
+      try {
+        const bidReason = classifyAdBid(reqUrl, bodyPrev);
+        if (bidReason) {
+          emit({ kind: "ad-bid", url: reqUrl, method: reqMethod, detail: bidReason, stack });
+          if (hasSpoofTag("ad-auction")) {
+            emitSpoofHit("ad-auction", reqUrl);
+            return Promise.resolve(new Response(null, { status: 204 }));
+          }
+        } else if (isCookieSyncUrl(reqUrl)) {
+          emit({ kind: "cookie-sync", url: reqUrl, method: reqMethod, stack });
+          if (hasSpoofTag("cookie-sync")) {
+            emitSpoofHit("cookie-sync", reqUrl);
+            return Promise.resolve(new Response(null, { status: 204 }));
+          }
+        }
       } catch (e) {}
       // Silence: if the initiating-script origin matches a
       // silence rule, skip the real fetch and fake a 204.
@@ -366,14 +497,49 @@
     };
     XMLHttpRequest.prototype.send = function hushXhrSend(body) {
       const stack = cap();
+      const reqUrl = this.__hush_url || "";
+      const reqMethod = this.__hush_method || "";
+      const bodyPrev = previewBody(body);
       try {
         emit({
           kind: "xhr",
-          url: this.__hush_url || "",
-          method: this.__hush_method || "",
-          bodyPreview: previewBody(body),
+          url: reqUrl,
+          method: reqMethod,
+          bodyPreview: bodyPrev,
           stack
         });
+      } catch (e) {}
+      const fakeXhr204 = (xhr) => {
+        setTimeout(() => {
+          try {
+            Object.defineProperty(xhr, "readyState", { value: 4, configurable: true });
+            Object.defineProperty(xhr, "status", { value: 204, configurable: true });
+            Object.defineProperty(xhr, "statusText", { value: "No Content", configurable: true });
+            Object.defineProperty(xhr, "responseText", { value: "", configurable: true });
+            xhr.dispatchEvent(new Event("readystatechange"));
+            xhr.dispatchEvent(new Event("load"));
+            xhr.dispatchEvent(new Event("loadend"));
+          } catch (e) { /* XHR already finalized */ }
+        }, 0);
+      };
+      // Ad-auction / cookie-sync detection + kill-switch enforcement.
+      try {
+        const bidReason = classifyAdBid(reqUrl, bodyPrev);
+        if (bidReason) {
+          emit({ kind: "ad-bid", url: reqUrl, method: reqMethod || "POST", detail: bidReason, stack });
+          if (hasSpoofTag("ad-auction")) {
+            emitSpoofHit("ad-auction", reqUrl);
+            fakeXhr204(this);
+            return;
+          }
+        } else if (isCookieSyncUrl(reqUrl)) {
+          emit({ kind: "cookie-sync", url: reqUrl, method: reqMethod || "GET", stack });
+          if (hasSpoofTag("cookie-sync")) {
+            emitSpoofHit("cookie-sync", reqUrl);
+            fakeXhr204(this);
+            return;
+          }
+        }
       } catch (e) {}
       // Silence: fake a 204 completion without touching the wire.
       // The readystatechange dispatch mirrors what an HTTP 204
@@ -384,18 +550,7 @@
         const match = findHostMatch(origin, "hushSilence");
         if (match) {
           emitHit("silence", origin, match);
-          const xhr = this;
-          setTimeout(() => {
-            try {
-              Object.defineProperty(xhr, "readyState", { value: 4, configurable: true });
-              Object.defineProperty(xhr, "status", { value: 204, configurable: true });
-              Object.defineProperty(xhr, "statusText", { value: "No Content", configurable: true });
-              Object.defineProperty(xhr, "responseText", { value: "", configurable: true });
-              xhr.dispatchEvent(new Event("readystatechange"));
-              xhr.dispatchEvent(new Event("load"));
-              xhr.dispatchEvent(new Event("loadend"));
-            } catch (e) { /* XHR already finalized */ }
-          }, 0);
+          fakeXhr204(this);
           return;
         }
       } catch (e) {}
@@ -409,13 +564,31 @@
       const _sendBeacon = navigator.sendBeacon.bind(navigator);
       navigator.sendBeacon = function hushSendBeacon(url, body) {
         const stack = cap();
+        const reqUrl = typeof url === "string" ? url : String(url);
+        const bodyPrev = previewBody(body);
         try {
           emit({
             kind: "beacon",
-            url: typeof url === "string" ? url : String(url),
-            bodyPreview: previewBody(body),
+            url: reqUrl,
+            bodyPreview: bodyPrev,
             stack
           });
+        } catch (e) {}
+        try {
+          const bidReason = classifyAdBid(reqUrl, bodyPrev);
+          if (bidReason) {
+            emit({ kind: "ad-bid", url: reqUrl, method: "BEACON", detail: bidReason, stack });
+            if (hasSpoofTag("ad-auction")) {
+              emitSpoofHit("ad-auction", reqUrl);
+              return true;
+            }
+          } else if (isCookieSyncUrl(reqUrl)) {
+            emit({ kind: "cookie-sync", url: reqUrl, method: "BEACON", stack });
+            if (hasSpoofTag("cookie-sync")) {
+              emitSpoofHit("cookie-sync", reqUrl);
+              return true;
+            }
+          }
         } catch (e) {}
         // Global kill-switch spoof: sendBeacon's literal purpose is
         // page-unload telemetry and has no user-beneficial use.
@@ -947,6 +1120,198 @@
     }
   } catch (e) {}
 
+  // Cookie-sync pixel & iframe src interception. Prebid's userSync
+  // module fires cookie syncs primarily via 1x1 Image pixels and
+  // hidden iframes (`new Image().src = ...`, `iframe.src = ...`).
+  function wrapSyncSrcSetter(proto, tagName) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(proto, "src");
+      if (!desc || typeof desc.set !== "function") return;
+      const origSet = desc.set;
+      Object.defineProperty(proto, "src", {
+        configurable: desc.configurable,
+        enumerable: desc.enumerable,
+        get: desc.get,
+        set: function hushSyncSrcSetter(val) {
+          const s = val == null ? "" : String(val);
+          if (isCookieSyncUrl(s)) {
+            try {
+              emit({ kind: "cookie-sync", url: s, method: tagName, stack: cap() });
+            } catch (e) {}
+            if (hasSpoofTag("cookie-sync")) {
+              emitSpoofHit("cookie-sync", s);
+              return;
+            }
+          }
+          return origSet.call(this, val);
+        }
+      });
+    } catch (e) {}
+  }
+  try { if (typeof HTMLImageElement !== "undefined") wrapSyncSrcSetter(HTMLImageElement.prototype, "img"); } catch (e) {}
+  try { if (typeof HTMLIFrameElement !== "undefined") wrapSyncSrcSetter(HTMLIFrameElement.prototype, "iframe"); } catch (e) {}
+  try {
+    if (typeof Element !== "undefined" && Element.prototype && typeof Element.prototype.setAttribute === "function") {
+      const _setAttribute = Element.prototype.setAttribute;
+      Element.prototype.setAttribute = function hushSetAttribute(name, value) {
+        if (typeof name === "string" && name.toLowerCase() === "src") {
+          const tag = this && this.tagName ? String(this.tagName).toLowerCase() : "";
+          if (tag === "img" || tag === "iframe") {
+            const s = value == null ? "" : String(value);
+            if (isCookieSyncUrl(s)) {
+              try {
+                emit({ kind: "cookie-sync", url: s, method: tag, stack: cap() });
+              } catch (e) {}
+              if (hasSpoofTag("cookie-sync")) {
+                emitSpoofHit("cookie-sync", s);
+                return;
+              }
+            }
+          }
+        }
+        return _setAttribute.apply(this, arguments);
+      };
+    }
+  } catch (e) {}
+
+  // Ad-auction framework poll + proactive neutralization. Catches
+  // Prebid.js (including publisher-renamed instances in `_pbjsGlobals`),
+  // Amazon TAM, GPT, OpenWrap, and self-hosted auction scripts.
+  const AUCTION_GLOBALS = [
+    ["pbjs", "Prebid.js"],
+    ["pbjsChunk", "Prebid.js"],
+    ["owpbjs", "PubMatic OpenWrap"],
+    ["apstag", "Amazon TAM"],
+    ["googletag", "Google Publisher Tag"],
+    ["htlbid", "HTL Bid"],
+    ["adthrive", "Raptive/AdThrive"],
+    ["mediavine", "Mediavine"],
+    ["freestar", "Freestar"]
+  ];
+  const AUCTION_SCRIPT_HINTS = [
+    "/prebid", "prebid.js", "prebid.min.js", "pbjs",
+    "apstag.js", "gpt.js", "openwrap", "header-bidding", "htlbid"
+  ];
+
+  function findAuctionScriptUrls() {
+    const out = [];
+    try {
+      if (!document || typeof document.querySelectorAll !== "function") return out;
+      const scripts = document.querySelectorAll("script[src]");
+      for (let i = 0; i < scripts.length; i++) {
+        const src = scripts[i].src || (scripts[i].getAttribute && scripts[i].getAttribute("src")) || "";
+        if (!src) continue;
+        const lower = src.toLowerCase();
+        for (let j = 0; j < AUCTION_SCRIPT_HINTS.length; j++) {
+          if (lower.indexOf(AUCTION_SCRIPT_HINTS[j]) >= 0) {
+            out.push(src);
+            break;
+          }
+        }
+      }
+    } catch (e) {}
+    return out;
+  }
+
+  function neutralizePrebidInstance(inst, label) {
+    if (!inst || typeof inst !== "object") return;
+    try {
+      if (typeof inst.requestBids === "function" && !inst.requestBids.__hush_wrapped) {
+        const wrapped = function hushNoopRequestBids(opts) {
+          emitSpoofHit("ad-auction", label + ".requestBids");
+          try {
+            if (opts && typeof opts.bidsBackHandler === "function") {
+              setTimeout(() => { try { opts.bidsBackHandler({}); } catch (_) {} }, 0);
+            }
+          } catch (_) {}
+        };
+        wrapped.__hush_wrapped = true;
+        inst.requestBids = wrapped;
+      }
+      if (typeof inst.triggerUserSyncs === "function" && !inst.triggerUserSyncs.__hush_wrapped) {
+        const wrappedSync = function hushNoopTriggerUserSyncs() {
+          emitSpoofHit("cookie-sync", label + ".triggerUserSyncs");
+        };
+        wrappedSync.__hush_wrapped = true;
+        inst.triggerUserSyncs = wrappedSync;
+      }
+    } catch (e) {}
+  }
+
+  function pollAuctionGlobals() {
+    const found = [];
+    const seenKeys = new Set();
+    const scriptUrls = findAuctionScriptUrls();
+    const firstScript = scriptUrls.length ? scriptUrls[0] : null;
+
+    // 1. Prebid's own registry of global names (catches renamed/self-hosted builds).
+    try {
+      if (Array.isArray(window._pbjsGlobals)) {
+        for (const name of window._pbjsGlobals) {
+          if (typeof name === "string" && name && !seenKeys.has(name)) {
+            seenKeys.add(name);
+            const entry = { key: name, vendor: "Prebid.js" };
+            if (firstScript) entry.scriptUrl = firstScript;
+            found.push(entry);
+            if (hasSpoofTag("ad-auction")) {
+              neutralizePrebidInstance(window[name], "window." + name);
+            }
+          }
+        }
+      }
+    } catch (e) {}
+
+    // 2. Known auction globals.
+    for (const [key, vendor] of AUCTION_GLOBALS) {
+      if (seenKeys.has(key)) continue;
+      try {
+        const v = window[key];
+        if (typeof v !== "undefined" && v !== null) {
+          seenKeys.add(key);
+          const entry = { key, vendor };
+          if (firstScript) entry.scriptUrl = firstScript;
+          found.push(entry);
+          if (hasSpoofTag("ad-auction")) {
+            if (vendor === "Prebid.js" || vendor === "PubMatic OpenWrap") {
+              neutralizePrebidInstance(v, "window." + key);
+            } else if (key === "apstag" && typeof v.fetchBids === "function" && !v.fetchBids.__hush_wrapped) {
+              const wrappedTam = function hushNoopFetchBids(_cfg, cb) {
+                emitSpoofHit("ad-auction", "window.apstag.fetchBids");
+                if (typeof cb === "function") {
+                  setTimeout(() => { try { cb([]); } catch (_) {} }, 0);
+                }
+              };
+              wrappedTam.__hush_wrapped = true;
+              v.fetchBids = wrappedTam;
+            }
+          }
+        }
+      } catch (e) {}
+    }
+
+    // 3. Any auction <script src> not yet attached to a global.
+    for (const sUrl of scriptUrls) {
+      if (!found.some(f => f.scriptUrl === sUrl)) {
+        found.push({ key: "script", vendor: "Ad Auction Script", scriptUrl: sUrl });
+      }
+    }
+
+    if (found.length) {
+      try { emit({ kind: "auction-global", frameworks: found }); } catch (e) {}
+      if (hasSpoofTag("ad-auction")) {
+        for (const f of found) {
+          const label = f.scriptUrl || ("auction:" + f.vendor + " (window." + f.key + ")");
+          emitSpoofHit("ad-auction", label);
+        }
+      }
+    }
+  }
+  try {
+    if (window.__hush_mainworld__) {
+      window.__hush_mainworld__.pollAuctionGlobals = pollAuctionGlobals;
+    }
+  } catch (e) {}
+
   // Replay-global poll (stays JS - no prototype hook, just a poll).
   const REPLAY_GLOBALS = [
     ["_hjSettings", "Hotjar"], ["_hjid", "Hotjar"], ["hj", "Hotjar"],
@@ -973,6 +1338,8 @@
     const scheduleReplayCheck = () => {
       setTimeout(pollReplayGlobals, 2000);
       setTimeout(pollReplayGlobals, 8000);
+      setTimeout(pollAuctionGlobals, 2000);
+      setTimeout(pollAuctionGlobals, 8000);
     };
     if (document.readyState === "loading") {
       document.addEventListener("DOMContentLoaded", scheduleReplayCheck, { once: true });

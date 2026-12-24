@@ -270,7 +270,9 @@ behavioral / heuristic, then Hush at the right edge for contrast.
 | WebGL fingerprint defense | ✗ | ✗ | ✗ | ✗ | ✔ randomize | ✗ | ✔ spoof (opt-in) |
 | Audio fingerprint defense | ✗ | ✗ | ✗ | ✗ | ✔ randomize | ✗ | ✔ spoof (opt-in) |
 | Font-enum fingerprint defense | ✗ | ✗ | ✗ | ✗ | ✔ randomize | ✗ | ✔ spoof (opt-in) |
-| Navigator/screen property defense | ✗ | ✗ | ✗ | ✗ | ✔ randomize | ✗ | planned (Tier 3 detect) |
+| Navigator/screen property defense | ✗ | ✗ | ✗ | ✗ | ✔ randomize | ✗ | ✔ detect (Tier 3) |
+| **Always-on API kill-switches** (`sendbeacon`, `clipboard-read`, `bluetooth`/`usb`/`hid`/`serial`) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | **✔ global spoof (default-on)** |
+| **Self-hosted ad-auction & cookie-sync defense** | list-based | list-based | ✗ | ✗ | list-based | ✗ | **✔ behavioral + kill-switch** |
 | Query-parameter stripping | via list | ✗ | ✗ | ✗ | ✔ | ✗ | planned (per-site `strip`) |
 | Referrer header rewriting | via list | ✗ | ✗ | ✗ | ✔ | ✗ | planned (per-site `referrer`) |
 | Bounce-tracking / debouncing | via list | ✗ | ✗ | ✗ | ✔ | ✗ | planned (site-specific detect) |

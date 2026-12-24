@@ -1114,14 +1114,25 @@ fn RulesTable(initial: Config) -> impl IntoView {
         // Health input for this render pass. Allows are derived
         // from the live config, so shadow detection re-evaluates
         // whenever the user adds / reorders / disables an allow
-        // rule. Hit counts + broken sets come from the async fetch
-        // and stay stable for the life of the options page.
-        let all_allows: Vec<RuleEntry> = config.with(|c| {
-            let mut v: Vec<RuleEntry> = Vec::new();
-            for site in c.values() {
-                v.extend(site.allow.iter().cloned());
+        // rule. Because site-scoped DNR allow rules set
+        // `initiatorDomains: [domain]`, a site-scoped allow only
+        // shadows blocks within that same scope (never global or
+        // other-site blocks); global allows shadow every scope.
+        let (global_allows, allows_by_scope): (
+            Vec<RuleEntry>,
+            std::collections::HashMap<String, Vec<RuleEntry>>,
+        ) = config.with(|c| {
+            let g = c
+                .get(crate::types::GLOBAL_SCOPE_KEY)
+                .map(|s| s.allow.clone())
+                .unwrap_or_default();
+            let mut by_scope = std::collections::HashMap::new();
+            for (scope, site) in c.iter() {
+                if scope.as_str() != crate::types::GLOBAL_SCOPE_KEY && !site.allow.is_empty() {
+                    by_scope.insert(scope.clone(), site.allow.clone());
+                }
             }
-            v
+            (g, by_scope)
         });
         let h_snap = health.get();
 
@@ -1129,7 +1140,19 @@ fn RulesTable(initial: Config) -> impl IntoView {
             .into_iter()
             .enumerate()
             .map(|(flat_idx, row)| {
-                let (status, shadowed_by, hits) = h_snap.health_for(&row, &all_allows);
+                let scoped_allows: Vec<RuleEntry> =
+                    if row.scope == crate::types::GLOBAL_SCOPE_KEY {
+                        global_allows.clone()
+                    } else if let Some(site_allows) = allows_by_scope.get(&row.scope) {
+                        global_allows
+                            .iter()
+                            .chain(site_allows.iter())
+                            .cloned()
+                            .collect()
+                    } else {
+                        global_allows.clone()
+                    };
+                let (status, shadowed_by, hits) = h_snap.health_for(&row, &scoped_allows);
                 view! {
                     <RuleRow
                         config=config

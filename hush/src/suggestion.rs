@@ -22,10 +22,9 @@ pub fn build_suggestion(input: &BuildSuggestionInput) -> Suggestion {
         SuggestionLayer::Block => &input.existing_block,
         SuggestionLayer::Remove => &input.existing_remove,
         SuggestionLayer::Hide => &input.existing_hide,
-        // Neuter / silence suggestions don't dedup yet. The
-        // detector pipeline doesn't populate their "existing"
-        // lists. Always-emit for now; revisit when the
-        // replay-listener detector upgrades to Neuter.
+        // Neuter / silence dedup runs upstream in `DetectCtx::is_covered`
+        // (including cross-layer block coverage); `SuggestionDiag` only
+        // carries block/remove/hide lists for the popup's "Why?" panel.
         SuggestionLayer::Neuter | SuggestionLayer::Silence => &[],
     };
     let dedup_result = if existing_for_layer.iter().any(|v| v == &input.value) {

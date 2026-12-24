@@ -1,8 +1,8 @@
 # Current user-facing features
 
 Snapshot of what's shipped in Hush right now. Systems list, not
-changelog (see [CHANGELOG.md](../CHANGELOG.md) for dated rollout
-notes and [history.md](history.md) for retired stage narrative).
+release notes (those are on the GitHub release; see
+[history.md](history.md) for retired stage narrative).
 
 ## Seven rule actions
 
@@ -36,7 +36,10 @@ available:
   `font-enum`. Kill-switch kinds (no legitimate user-side use;
   recommended Global scope): `sendbeacon` (neutralizes the
   page-unload telemetry API), `clipboard-read`, `bluetooth`,
-  `usb`, `hid`, `serial` (device-probe APIs). Kill-switches ship
+  `usb`, `hid`, `serial` (device-probe APIs), `ad-auction`
+  (header-bidding script logging, `pbjs.requestBids` neutralization,
+  and OpenRTB bid blocking), and `cookie-sync` (blocks ad-tech
+  cookie-sync fetches, pixels, and sync iframes). Kill-switches ship
   on by default in the seed `sites.json` Global scope and in
   `profiles/brave-supplement.json`.
 
@@ -208,6 +211,19 @@ Signals currently emitted:
 - Hot 2D canvas draw ops sample target-canvas visibility once
   per 100ms per canvas. Sustained invisible-canvas draws → block
   suggestion for the script origin. Confidence 70.
+
+**Ad auctions & cookie sync**:
+
+- Header-bidding / OpenRTB bid endpoints (`/openrtb2/auction`,
+  `/ut/v3/prebid`, `/e/dtb/bid`, `/gampad/ads`, OpenRTB JSON bodies on
+  renamed first-party paths) and auction globals (`window._pbjsGlobals`,
+  `pbjs`, `owpbjs`, `apstag`, `googletag`, self-hosted `<script src>`
+  matches) -> surgical Block suggestion (host-level for third-party /
+  subdomains, path-anchored for same-origin self-hosted scripts).
+  Confidence 95.
+- Ad-tech cookie syncs (`/cookie_sync`, `/usersync`, `/setuid`,
+  `/getuid`, `/load-cookie`, sync pixels via `img.src`, hidden sync
+  iframes via `iframe.src`) -> surgical Block suggestion. Confidence 90.
 
 ## Per-suggestion actions
 

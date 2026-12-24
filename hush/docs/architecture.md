@@ -115,9 +115,12 @@ Rules also carry optional metadata used by the log and the editor:
      - Kill-switch kinds (recommended Global scope, shipped on by
        default in `sites.json` and `profiles/brave-supplement.json`):
        `sendbeacon` (returns `true` without firing),
-       `clipboard-read` (rejects with `NotAllowedError`), and
+       `clipboard-read` (rejects with `NotAllowedError`),
        device-probe kills `bluetooth`, `usb`, `hid`, `serial`
-       (reject with `NotFoundError`).
+       (reject with `NotFoundError`), `ad-auction` (logs header-bidding
+       scripts, neutralizes `pbjs.requestBids`/`apstag.fetchBids`, and
+       blocks OpenRTB bid requests), and `cookie-sync` (blocks ad-tech
+       cookie-sync fetches, pixels, and sync iframes).
    Lets the page keep rendering while killing the fingerprint's
    entropy contribution. Opt-in per site (or Global for kill-switches)
    via the `spoof` array (kind tags) in SiteConfig. Each kind fires
@@ -186,7 +189,7 @@ there is no cross-action ordering beyond the Allow/Block override.
   fingerprint signal or API kill-switch to neutralize. Currently
   supported: `webgl-unmasked`, `canvas`, `audio`, `font-enum`,
   `sendbeacon`, `clipboard-read`, `bluetooth`, `usb`, `hid`,
-  `serial`.
+  `serial`, `ad-auction`, `cookie-sync`.
 
 ### The rule-hit event
 
